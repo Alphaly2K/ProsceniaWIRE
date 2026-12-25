@@ -1197,9 +1197,18 @@ impl Process64 {
                 }
                 continue;
             }
-            if self.cpu.rip == self.host_return_pc {
-                if self.host_return_pc != RETURN {
-                    return Ok(Outcome::Returned(self.cpu.regs[0]));
+            if self.cpu.rip == self.host_return_pc && self.host_return_pc != RETURN {
+                return Ok(Outcome::Returned(self.cpu.regs[0]));
+            }
+            if self.cpu.rip == RETURN {
+                if self.runtime.active_thread() == 1
+                    && self.exit_code.is_none()
+                    && self.host_return_pc != RETURN
+                {
+                    return Err(format!(
+                        "unexpected outer RETURN sentinel during nested host call (expected {:#x})",
+                        self.host_return_pc
+                    ));
                 }
                 if self.current.require_true && self.cpu.regs[0] as u32 == 0 {
                     return Err(format!(
@@ -1405,6 +1414,11 @@ impl Process64 {
                     Control::Unwind { dll, args } => self.unwind_exception(dll, args)?,
                     Control::Exited(code) => return Ok(Outcome::Exited(code)),
                 }
+            } else if is_sentinel_pc(self.cpu.rip) {
+                return Err(format!(
+                    "unexpected AMD64 sentinel PC {:#x} (host_return_pc={:#x})",
+                    self.cpu.rip, self.host_return_pc
+                ));
             } else {
                 // Guest instructions cannot mutate host thread metadata or
                 // dispatch an API. Keep the outer scheduler/callback machinery

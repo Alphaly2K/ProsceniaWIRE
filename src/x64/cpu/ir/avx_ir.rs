@@ -4,9 +4,9 @@
 //! Reuses pure lane helpers from `super::super::avx` and zeroes `ymm_hi` on every
 //! VEX-128 register write per Intel SDM Vol. 1 Section 14.3.
 use super::super::avx::{
-    cmp_f32, cmp_f64, f32_at, f64_at, is_ymm, pshufd_128, round_f32, round_f64, set_f32_at,
-    set_f64_at, set_u32_at, set_u64_at, shuffle_pd, shuffle_ps, u32_at, u64_at, vec_idx,
-    x86_max_f32, x86_max_f64, x86_min_f32, x86_min_f64,
+    cmp_f32, cmp_f64, f32_at, f64_at, is_ymm, pshufd_128, round_f32, round_f32_mxcsr, round_f64,
+    round_f64_mxcsr, set_f32_at, set_f64_at, set_u32_at, set_u64_at, shuffle_pd, shuffle_ps,
+    u32_at, u64_at, vec_idx, x86_max_f32, x86_max_f64, x86_min_f32, x86_min_f64,
 };
 use super::*;
 
@@ -154,11 +154,21 @@ pub(super) fn supports(m: M) -> bool {
             | M::Vcmppd
             | M::Vcmpsd
             | M::Vcvttps2dq
+            | M::Vcvtps2dq
             | M::Vcvtdq2ps
+            | M::Vcvtdq2pd
+            | M::Vcvttpd2dq
+            | M::Vcvtpd2dq
             | M::Vcvttss2si
+            | M::Vcvtss2si
             | M::Vcvtsi2ss
+            | M::Vcvttsd2si
+            | M::Vcvtsd2si
+            | M::Vcvtsi2sd
             | M::Vcvtps2pd
             | M::Vcvtpd2ps
+            | M::Vcvtss2sd
+            | M::Vcvtsd2ss
             | M::Vroundss
             | M::Vroundsd
             | M::Vmovmskps
@@ -774,7 +784,14 @@ pub(super) fn lower(i: &Instruction, mut ir: ScalarIr) -> Option<ScalarIr> {
             let scalar = matches!(m, M::Vcmpss | M::Vcmpsd);
             ir.opcode = (AVX_CMP_CVT << 2) | u8::from(wide && !scalar);
         }
-        M::Vcvttps2dq | M::Vcvtdq2ps | M::Vcvtps2pd | M::Vcvtpd2ps => {
+        M::Vcvttps2dq
+        | M::Vcvtps2dq
+        | M::Vcvtdq2ps
+        | M::Vcvtdq2pd
+        | M::Vcvttpd2dq
+        | M::Vcvtpd2dq
+        | M::Vcvtps2pd
+        | M::Vcvtpd2ps => {
             if i.op_count() != 2 || i.op0_kind() != OpKind::Register {
                 return None;
             }
@@ -784,21 +801,30 @@ pub(super) fn lower(i: &Instruction, mut ir: ScalarIr) -> Option<ScalarIr> {
                 M::Vcvttps2dq => 4,
                 M::Vcvtdq2ps => 5,
                 M::Vcvtps2pd => 6,
-                _ => 7,
+                M::Vcvtpd2ps => 7,
+                M::Vcvtps2dq => 21,
+                M::Vcvtdq2pd => 22,
+                M::Vcvttpd2dq => 23,
+                _ => 24,
             };
             ir.opcode = (AVX_CMP_CVT << 2) | u8::from(wide);
         }
-        M::Vcvttss2si => {
+        M::Vcvttss2si | M::Vcvtss2si | M::Vcvttsd2si | M::Vcvtsd2si => {
             if i.op_count() != 2 || i.op0_kind() != OpKind::Register {
                 return None;
             }
             let (dst, is64) = encode_gpr_or_mem(&mut ir, i, 0)?;
             ir.dst = dst;
             ir.src = encode_src1_or_mem(&mut ir, i, 1)?;
-            ir.aux = 8;
+            ir.aux = match m {
+                M::Vcvttss2si => 8,
+                M::Vcvtss2si => 15,
+                M::Vcvttsd2si => 16,
+                _ => 17,
+            };
             ir.opcode = (AVX_CMP_CVT << 2) | u8::from(is64);
         }
-        M::Vcvtsi2ss => {
+        M::Vcvtsi2ss | M::Vcvtsi2sd => {
             if i.op_count() != 3 || i.op0_kind() != OpKind::Register || i.op1_kind() != OpKind::Register {
                 return None;
             }
@@ -810,8 +836,18 @@ pub(super) fn lower(i: &Instruction, mut ir: ScalarIr) -> Option<ScalarIr> {
             } else {
                 ir.base = s2;
             }
-            ir.aux = 9;
+            ir.aux = if m == M::Vcvtsi2ss { 9 } else { 18 };
             ir.opcode = (AVX_CMP_CVT << 2) | u8::from(is64);
+        }
+        M::Vcvtss2sd | M::Vcvtsd2ss => {
+            if i.op_count() != 3 || i.op0_kind() != OpKind::Register || i.op1_kind() != OpKind::Register {
+                return None;
+            }
+            ir.dst = vec_idx(i.op0_register()).ok()?.0 as u8;
+            ir.src = vec_idx(i.op1_register()).ok()?.0 as u8;
+            encode_src2(&mut ir, i, 2)?;
+            ir.aux = if m == M::Vcvtss2sd { 19 } else { 20 };
+            ir.opcode = AVX_CMP_CVT << 2;
         }
         M::Vroundss | M::Vroundsd => {
             if i.op_count() != 4
@@ -1819,7 +1855,7 @@ impl ScalarIr {
                     }
                     cpu.regs[self.dst as usize] = mask;
                 }
-                _ => {
+                14 => {
                     let s = read_vec_reg(cpu, self.src as usize, wide);
                     let mut mask = 0u64;
                     for k in 0..w {
@@ -1829,6 +1865,117 @@ impl ScalarIr {
                     }
                     cpu.regs[self.dst as usize] = mask;
                 }
+                15 => {
+                    let s = f32_at(&self.avx_read_src1(cpu, mem, 4)?, 0);
+                    let r = round_f32_mxcsr(s, cpu.mxcsr);
+                    let v = if wide {
+                        if !r.is_finite()
+                            || r >= 9223372036854775808.0
+                            || r < -9223372036854775808.0
+                        {
+                            i64::MIN as u64
+                        } else {
+                            (r as i64) as u64
+                        }
+                    } else if !r.is_finite() || r >= 2147483648.0 || r < -2147483648.0 {
+                        i32::MIN as u32 as u64
+                    } else {
+                        (r as i32) as u32 as u64
+                    };
+                    cpu.regs[self.dst as usize] = v;
+                }
+                16 | 17 => {
+                    let s = f64_at(&self.avx_read_src1(cpu, mem, 8)?, 0);
+                    let r = if self.aux == 16 {
+                        s.trunc()
+                    } else {
+                        round_f64_mxcsr(s, cpu.mxcsr)
+                    };
+                    let v = if wide {
+                        if !r.is_finite()
+                            || r >= 9223372036854775808.0
+                            || r < -9223372036854775808.0
+                        {
+                            i64::MIN as u64
+                        } else {
+                            (r as i64) as u64
+                        }
+                    } else if !r.is_finite() || r >= 2147483648.0 || r < -2147483648.0 {
+                        i32::MIN as u32 as u64
+                    } else {
+                        (r as i32) as u32 as u64
+                    };
+                    cpu.regs[self.dst as usize] = v;
+                }
+                18 => {
+                    let mut a = read_vec_reg(cpu, self.src as usize, false);
+                    let raw = if (self.addressing & SRC2_MEM) != 0 {
+                        mem.read_int(self.address(cpu), if wide { 8 } else { 4 })?
+                    } else {
+                        cpu.regs[self.base as usize]
+                    };
+                    let val = if wide {
+                        raw as i64 as f64
+                    } else {
+                        raw as i32 as f64
+                    };
+                    set_f64_at(&mut a, 0, val);
+                    write_vec_reg(cpu, self.dst as usize, false, &a);
+                }
+                19 => {
+                    let mut a = read_vec_reg(cpu, self.src as usize, false);
+                    let b = self.avx_read_src2(cpu, mem, 4)?;
+                    set_f64_at(&mut a, 0, f32_at(&b, 0) as f64);
+                    write_vec_reg(cpu, self.dst as usize, false, &a);
+                }
+                20 => {
+                    let mut a = read_vec_reg(cpu, self.src as usize, false);
+                    let b = self.avx_read_src2(cpu, mem, 8)?;
+                    set_f32_at(&mut a, 0, f64_at(&b, 0) as f32);
+                    write_vec_reg(cpu, self.dst as usize, false, &a);
+                }
+                21 => {
+                    let s = self.avx_read_src1(cpu, mem, w)?;
+                    let mut out = [0u8; 32];
+                    for l in 0..f32_lanes {
+                        let x = round_f32_mxcsr(f32_at(&s, l), cpu.mxcsr);
+                        let r = if !x.is_finite() || x >= 2147483648.0 || x < -2147483648.0 {
+                            i32::MIN as u32
+                        } else {
+                            (x as i32) as u32
+                        };
+                        set_u32_at(&mut out, l, r);
+                    }
+                    write_vec_reg(cpu, self.dst as usize, wide, &out);
+                }
+                22 => {
+                    let s = self.avx_read_src1(cpu, mem, if wide { 16 } else { 8 })?;
+                    let mut out = [0u8; 32];
+                    for l in 0..f64_lanes {
+                        set_f64_at(&mut out, l, (u32_at(&s, l) as i32) as f64);
+                    }
+                    write_vec_reg(cpu, self.dst as usize, wide, &out);
+                }
+                23 | 24 => {
+                    let s = self.avx_read_src1(cpu, mem, w)?;
+                    let mut out = [0u8; 32];
+                    for l in 0..f64_lanes {
+                        let x = f64_at(&s, l);
+                        let r = if self.aux == 23 {
+                            x.trunc()
+                        } else {
+                            round_f64_mxcsr(x, cpu.mxcsr)
+                        };
+                        let iv = if !r.is_finite() || r >= 2147483648.0 || r < -2147483648.0 {
+                            i32::MIN as u32
+                        } else {
+                            (r as i32) as u32
+                        };
+                        set_u32_at(&mut out, l, iv);
+                    }
+                    write_vec_reg(cpu, self.dst as usize, false, &out);
+                }
+                _ => return Err(format!("unhandled AVX_CMP_CVT aux {}", self.aux)),
             },
             _ => return Err(format!("unhandled AVX IR opcode {op}")),
         }

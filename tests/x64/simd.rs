@@ -543,3 +543,141 @@ fn amd64_fprem_reduces_large_exponents_and_preserves_exception_rollback() {
     assert_eq!(cpu.fpu.sw & 0x41, 0x41);
 }
 
+#[test]
+fn avx_scalar_and_packed_conversions_match_between_interpreter_and_ir() {
+    fn run_both(
+        code: &[u8],
+        mem_init: Option<(u64, &[u8])>,
+        setup: impl Fn(&mut Cpu64),
+    ) -> Cpu64 {
+        let mut mem_ir = Memory::default();
+        mem_ir.map(BASE, 4096, READ | WRITE | EXECUTE).unwrap();
+        mem_ir.write(BASE, code).unwrap();
+        mem_ir.protect(BASE, 4096, READ | EXECUTE).unwrap();
+        mem_ir.map(STACK, 4096, READ | WRITE).unwrap();
+        if let Some((addr, data)) = mem_init {
+            mem_ir.write(addr, data).unwrap();
+        }
+        // Run twice on mem_ir so the second execution runs from the cached IR slot.
+        let mut cpu_ir1 = Cpu64::new(BASE, STACK);
+        setup(&mut cpu_ir1);
+        cpu_ir1.step(&mut mem_ir).unwrap();
+
+        let mut cpu_ir2 = Cpu64::new(BASE, STACK);
+        setup(&mut cpu_ir2);
+        cpu_ir2.step(&mut mem_ir).unwrap();
+        assert_eq!(cpu_ir2.regs, cpu_ir1.regs, "cached IR step GPR mismatch");
+        assert_eq!(cpu_ir2.xmm, cpu_ir1.xmm, "cached IR step XMM mismatch");
+        assert_eq!(cpu_ir2.ymm_hi, cpu_ir1.ymm_hi, "cached IR step YMM_HI mismatch");
+        cpu_ir1
+    }
+
+    let hi_sentinel = 0x1122_3344_5566_7788u64.to_le_bytes();
+    let set_xmm1_and_dirty_ymm0 = |c: &mut Cpu64| {
+        c.xmm[1][8..16].copy_from_slice(&hi_sentinel);
+        c.ymm_hi[0] = [0xAA; 16];
+    };
+
+    // 1. vcvtsi2sd xmm0, xmm1, eax (32-bit signed reg) -> preserves xmm1[127:64], zeroes ymm0[255:128]
+    let c = run_both(&[0xC5, 0xF3, 0x2A, 0xC0], None, |c| {
+        set_xmm1_and_dirty_ymm0(c);
+        c.regs[0] = 0xFFFF_FFFF_FFFF_FFD6u64; // eax = -42
+    });
+    assert_eq!(f64::from_le_bytes(c.xmm[0][0..8].try_into().unwrap()), -42.0);
+    assert_eq!(&c.xmm[0][8..16], &hi_sentinel);
+    assert_eq!(c.ymm_hi[0], [0u8; 16]);
+
+    // 2. vcvtsi2sd xmm0, xmm1, rax (64-bit signed reg)
+    let big_i64: i64 = -9_007_199_254_740_991;
+    let c = run_both(&[0xC4, 0xE1, 0xF3, 0x2A, 0xC0], None, |c| {
+        set_xmm1_and_dirty_ymm0(c);
+        c.regs[0] = big_i64 as u64;
+    });
+    assert_eq!(
+        f64::from_le_bytes(c.xmm[0][0..8].try_into().unwrap()),
+        big_i64 as f64
+    );
+    assert_eq!(&c.xmm[0][8..16], &hi_sentinel);
+    assert_eq!(c.ymm_hi[0], [0u8; 16]);
+
+    // 3. vcvtsi2sd xmm0, xmm1, dword ptr [rsi] and qword ptr [rsi]
+    let c = run_both(&[0xC5, 0xF3, 0x2A, 0x06], Some((STACK + 64, &(-12345i32).to_le_bytes())), |c| {
+        set_xmm1_and_dirty_ymm0(c);
+        c.regs[6] = STACK + 64;
+    });
+    assert_eq!(f64::from_le_bytes(c.xmm[0][0..8].try_into().unwrap()), -12345.0);
+    assert_eq!(c.ymm_hi[0], [0u8; 16]);
+
+    let c = run_both(&[0xC4, 0xE1, 0xF3, 0x2A, 0x06], Some((STACK + 64, &1_000_000_000_000i64.to_le_bytes())), |c| {
+        set_xmm1_and_dirty_ymm0(c);
+        c.regs[6] = STACK + 64;
+    });
+    assert_eq!(f64::from_le_bytes(c.xmm[0][0..8].try_into().unwrap()), 1_000_000_000_000.0);
+    assert_eq!(c.ymm_hi[0], [0u8; 16]);
+
+    // 4. vcvtsd2si eax/rax, xmm0 (rounding modes + overflow indefinite + 32-bit zero extension)
+    let c = run_both(&[0xC5, 0xFB, 0x2D, 0xC0], None, |c| {
+        c.regs[0] = u64::MAX;
+        c.xmm[0][0..8].copy_from_slice(&(-3.6f64).to_le_bytes());
+    });
+    assert_eq!(c.regs[0], (-4i32) as u32 as u64);
+
+    // Floor rounding mode (MXCSR RC=1 -> bit 13)
+    let c = run_both(&[0xC5, 0xFB, 0x2D, 0xC0], None, |c| {
+        c.mxcsr = 0x3F80; // RC=1 (floor)
+        c.xmm[0][0..8].copy_from_slice(&(2.9f64).to_le_bytes());
+    });
+    assert_eq!(c.regs[0], 2);
+
+    // 64-bit vcvtsd2si rax, xmm0 + NaN indefinite
+    let c = run_both(&[0xC4, 0xE1, 0xFB, 0x2D, 0xC0], None, |c| {
+        c.xmm[0][0..8].copy_from_slice(&f64::NAN.to_le_bytes());
+    });
+    assert_eq!(c.regs[0], i64::MIN as u64);
+
+    // 5. vcvttsd2si eax/rax, xmm0 & [rsi] (truncation + overflow)
+    let c = run_both(&[0xC5, 0xFB, 0x2C, 0xC0], None, |c| {
+        c.regs[0] = u64::MAX;
+        c.xmm[0][0..8].copy_from_slice(&(-3.9f64).to_le_bytes());
+    });
+    assert_eq!(c.regs[0], (-3i32) as u32 as u64);
+
+    let c = run_both(&[0xC4, 0xE1, 0xFB, 0x2C, 0x06], Some((STACK + 64, &(5_000_000_000.75f64).to_le_bytes())), |c| {
+        c.regs[6] = STACK + 64;
+    });
+    assert_eq!(c.regs[0], 5_000_000_000u64);
+
+    // 6. vcvtss2sd xmm0, xmm1, xmm2 / [rsi] and vcvtsd2ss xmm0, xmm1, xmm2 / [rsi]
+    let c = run_both(&[0xC5, 0xF2, 0x5A, 0xC2], None, |c| {
+        set_xmm1_and_dirty_ymm0(c);
+        c.xmm[2][0..4].copy_from_slice(&(1.5f32).to_le_bytes());
+    });
+    assert_eq!(f64::from_le_bytes(c.xmm[0][0..8].try_into().unwrap()), 1.5f64);
+    assert_eq!(&c.xmm[0][8..16], &hi_sentinel);
+    assert_eq!(c.ymm_hi[0], [0u8; 16]);
+
+    let c = run_both(&[0xC5, 0xF3, 0x5A, 0x06], Some((STACK + 64, &(-6.25f64).to_le_bytes())), |c| {
+        set_xmm1_and_dirty_ymm0(c);
+        c.xmm[1][4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        c.regs[6] = STACK + 64;
+    });
+    assert_eq!(f32::from_le_bytes(c.xmm[0][0..4].try_into().unwrap()), -6.25f32);
+    assert_eq!(&c.xmm[0][4..8], &0xDEAD_BEEFu32.to_le_bytes());
+    assert_eq!(&c.xmm[0][8..16], &hi_sentinel);
+    assert_eq!(c.ymm_hi[0], [0u8; 16]);
+
+    // 7. vcvtps2dq xmm0, xmm2 (128-bit rounded, zeroes ymm_hi)
+    let c = run_both(&[0xC5, 0xF9, 0x5B, 0xC2], None, |c| {
+        c.ymm_hi[0] = [0xBB; 16];
+        for (idx, val) in [1.5f32, 2.5f32, -2.5f32, f32::NAN].into_iter().enumerate() {
+            c.xmm[2][idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+    });
+    let lanes: Vec<i32> = (0..4)
+        .map(|l| i32::from_le_bytes(c.xmm[0][l * 4..l * 4 + 4].try_into().unwrap()))
+        .collect();
+    assert_eq!(lanes, vec![2, 2, -2, i32::MIN]);
+    assert_eq!(c.ymm_hi[0], [0u8; 16]);
+}
+
+

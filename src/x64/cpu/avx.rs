@@ -190,6 +190,7 @@ pub(super) fn is_avx(m: M) -> bool {
             | M::Vcmppd
             | M::Vcmpsd
             | M::Vcvttps2dq
+            | M::Vcvtps2dq
             | M::Vcvtdq2ps
             | M::Vcvtdq2pd
             | M::Vcvttpd2dq
@@ -197,6 +198,9 @@ pub(super) fn is_avx(m: M) -> bool {
             | M::Vcvttss2si
             | M::Vcvtss2si
             | M::Vcvtsi2ss
+            | M::Vcvttsd2si
+            | M::Vcvtsd2si
+            | M::Vcvtsi2sd
             | M::Vcvtps2pd
             | M::Vcvtpd2ps
             | M::Vcvtss2sd
@@ -257,6 +261,24 @@ pub(super) fn f64_at(v: &[u8; 32], idx: usize) -> f64 {
 #[inline]
 pub(super) fn set_f64_at(v: &mut [u8; 32], idx: usize, val: f64) {
     v[idx * 8..idx * 8 + 8].copy_from_slice(&val.to_le_bytes());
+}
+#[inline]
+pub(super) fn round_f32_mxcsr(x: f32, mxcsr: u32) -> f32 {
+    match (mxcsr >> 13) & 3 {
+        1 => x.floor(),
+        2 => x.ceil(),
+        3 => x.trunc(),
+        _ => x.round_ties_even(),
+    }
+}
+#[inline]
+pub(super) fn round_f64_mxcsr(x: f64, mxcsr: u32) -> f64 {
+    match (mxcsr >> 13) & 3 {
+        1 => x.floor(),
+        2 => x.ceil(),
+        3 => x.trunc(),
+        _ => x.round_ties_even(),
+    }
 }
 #[inline]
 pub(super) fn u32_at(v: &[u8; 32], idx: usize) -> u32 {
@@ -1843,17 +1865,22 @@ impl Cpu64 {
                 let (d, _) = vec_idx(i.op0_register())?;
                 self.set_vec(d, false, a);
             }
-            M::Vcvttps2dq => {
+            M::Vcvttps2dq | M::Vcvtps2dq => {
                 let s = self.avx_read_op(i, 1, mem, w)?;
                 let mut out = [0u8; 32];
                 for l in 0..f32_lanes {
                     let x = f32_at(&s, l);
-                    let r = if !x.is_finite() || x >= 2147483648.0 || x < -2147483648.0 {
+                    let r = if m == M::Vcvttps2dq {
+                        x.trunc()
+                    } else {
+                        round_f32_mxcsr(x, self.mxcsr)
+                    };
+                    let iv = if !r.is_finite() || r >= 2147483648.0 || r < -2147483648.0 {
                         i32::MIN as u32
                     } else {
-                        (x.trunc() as i32) as u32
+                        (r as i32) as u32
                     };
-                    set_u32_at(&mut out, l, r);
+                    set_u32_at(&mut out, l, iv);
                 }
                 let (d, dw) = vec_idx(i.op0_register())?;
                 self.set_vec(d, dw, out);
@@ -1881,7 +1908,11 @@ impl Cpu64 {
                 let mut out = [0u8; 32];
                 for l in 0..f64_lanes {
                     let x = f64_at(&s, l);
-                    let r = if m == M::Vcvttpd2dq { x.trunc() } else { x.round_ties_even() };
+                    let r = if m == M::Vcvttpd2dq {
+                        x.trunc()
+                    } else {
+                        round_f64_mxcsr(x, self.mxcsr)
+                    };
                     let iv = if !r.is_finite() || r >= 2147483648.0 || r < -2147483648.0 {
                         i32::MIN as u32
                     } else {
@@ -1894,7 +1925,11 @@ impl Cpu64 {
             }
             M::Vcvttss2si | M::Vcvtss2si => {
                 let s = f32_at(&self.avx_read_op(i, 1, mem, 4)?, 0);
-                let r = if m == M::Vcvttss2si { s.trunc() } else { s.round_ties_even() };
+                let r = if m == M::Vcvttss2si {
+                    s.trunc()
+                } else {
+                    round_f32_mxcsr(s, self.mxcsr)
+                };
                 let is64 = Self::width(i, 0)? == 64;
                 let v = if is64 {
                     if !r.is_finite() || r >= 9223372036854775808.0 || r < -9223372036854775808.0 {
@@ -1915,6 +1950,36 @@ impl Cpu64 {
                 let raw = self.read(i, 2, mem)?;
                 let val = if is64 { raw as i64 as f32 } else { raw as i32 as f32 };
                 set_f32_at(&mut a, 0, val);
+                let (d, _) = vec_idx(i.op0_register())?;
+                self.set_vec(d, false, a);
+            }
+            M::Vcvttsd2si | M::Vcvtsd2si => {
+                let s = f64_at(&self.avx_read_op(i, 1, mem, 8)?, 0);
+                let r = if m == M::Vcvttsd2si {
+                    s.trunc()
+                } else {
+                    round_f64_mxcsr(s, self.mxcsr)
+                };
+                let is64 = Self::width(i, 0)? == 64;
+                let v = if is64 {
+                    if !r.is_finite() || r >= 9223372036854775808.0 || r < -9223372036854775808.0 {
+                        i64::MIN as u64
+                    } else {
+                        (r as i64) as u64
+                    }
+                } else if !r.is_finite() || r >= 2147483648.0 || r < -2147483648.0 {
+                    i32::MIN as u32 as u64
+                } else {
+                    (r as i32) as u32 as u64
+                };
+                self.write(i, 0, v, mem)?;
+            }
+            M::Vcvtsi2sd => {
+                let mut a = self.avx_read_op(i, 1, mem, 16)?;
+                let is64 = Self::width(i, 2)? == 64;
+                let raw = self.read(i, 2, mem)?;
+                let val = if is64 { raw as i64 as f64 } else { raw as i32 as f64 };
+                set_f64_at(&mut a, 0, val);
                 let (d, _) = vec_idx(i.op0_register())?;
                 self.set_vec(d, false, a);
             }
@@ -2046,5 +2111,79 @@ impl Cpu64 {
             _ => return Err("unhandled AVX mnemonic".into()),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Cpu64;
+    use crate::x64::memory::{Memory, EXECUTE, READ, WRITE};
+
+    #[test]
+    fn avx_conversions_ir_matches_reference_interpreter() {
+        const CODE: u64 = 0x1_4000_0000;
+        const DATA: u64 = 0x1_4001_0000;
+        let cases: &[(&str, &[u8], Option<&[u8]>)] = &[
+            ("vcvtsi2sd_r32", &[0xC5, 0xF3, 0x2A, 0xC0], None),
+            ("vcvtsi2sd_r64", &[0xC4, 0xE1, 0xF3, 0x2A, 0xC0], None),
+            ("vcvtsi2sd_m32", &[0xC5, 0xF3, 0x2A, 0x06], Some(&(-77i32).to_le_bytes())),
+            ("vcvtsi2sd_m64", &[0xC4, 0xE1, 0xF3, 0x2A, 0x06], Some(&(-9_000_000_000i64).to_le_bytes())),
+            ("vcvtsd2si_r32", &[0xC5, 0xFB, 0x2D, 0xC0], None),
+            ("vcvtsd2si_r64", &[0xC4, 0xE1, 0xFB, 0x2D, 0xC0], None),
+            ("vcvttsd2si_r32", &[0xC5, 0xFB, 0x2C, 0xC0], None),
+            ("vcvttsd2si_r64_m64", &[0xC4, 0xE1, 0xFB, 0x2C, 0x06], Some(&(-123.9f64).to_le_bytes())),
+            ("vcvtss2sd_reg", &[0xC5, 0xF2, 0x5A, 0xC2], None),
+            ("vcvtsd2ss_m64", &[0xC5, 0xF3, 0x5A, 0x06], Some(&(3.25f64).to_le_bytes())),
+            ("vcvtps2dq_128", &[0xC5, 0xF9, 0x5B, 0xC2], None),
+            ("vcvtps2dq_256", &[0xC5, 0xFD, 0x5B, 0xC2], None),
+            ("vcvtdq2pd_256", &[0xC5, 0xFE, 0xE6, 0xC2], None),
+            ("vcvttpd2dq_256", &[0xC5, 0xFD, 0xE6, 0xC2], None),
+            ("vcvtpd2dq_256", &[0xC5, 0xFF, 0xE6, 0xC2], None),
+        ];
+
+        for &(label, code, data) in cases {
+            let init = |cpu: &mut Cpu64| {
+                cpu.regs[0] = (-123456789i64) as u64;
+                cpu.regs[6] = DATA;
+                cpu.xmm[0][0..8].copy_from_slice(&(-42.75f64).to_le_bytes());
+                cpu.xmm[1][8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+                cpu.xmm[2][0..8].copy_from_slice(&(-9.6f64).to_le_bytes());
+                cpu.xmm[2][8..16].copy_from_slice(&(3.5f64).to_le_bytes());
+                cpu.ymm_hi[0] = [0xAA; 16];
+                cpu.ymm_hi[2][0..8].copy_from_slice(&(1.5f64).to_le_bytes());
+                cpu.ymm_hi[2][8..16].copy_from_slice(&(-2.5f64).to_le_bytes());
+            };
+            let mut mem_ref = Memory::default();
+            mem_ref.map(CODE, 4096, READ | WRITE | EXECUTE).unwrap();
+            mem_ref.write(CODE, code).unwrap();
+            mem_ref.protect(CODE, 4096, READ | EXECUTE).unwrap();
+            mem_ref.map(DATA, 4096, READ | WRITE).unwrap();
+            if let Some(bytes) = data {
+                mem_ref.write(DATA, bytes).unwrap();
+            }
+            let mut cpu_ref = Cpu64::new(CODE, DATA + 2048);
+            init(&mut cpu_ref);
+            cpu_ref.step_reference(&mut mem_ref).unwrap();
+
+            let mut mem_ir = Memory::default();
+            mem_ir.map(CODE, 4096, READ | WRITE | EXECUTE).unwrap();
+            mem_ir.write(CODE, code).unwrap();
+            mem_ir.protect(CODE, 4096, READ | EXECUTE).unwrap();
+            mem_ir.map(DATA, 4096, READ | WRITE).unwrap();
+            if let Some(bytes) = data {
+                mem_ir.write(DATA, bytes).unwrap();
+            }
+            for pass in 0..2 {
+                let mut cpu_ir = Cpu64::new(CODE, DATA + 2048);
+                init(&mut cpu_ir);
+                cpu_ir.step(&mut mem_ir).unwrap();
+                assert_eq!(cpu_ir.regs, cpu_ref.regs, "{label} pass {pass} GPR mismatch");
+                assert_eq!(cpu_ir.xmm, cpu_ref.xmm, "{label} pass {pass} XMM mismatch");
+                assert_eq!(
+                    cpu_ir.ymm_hi, cpu_ref.ymm_hi,
+                    "{label} pass {pass} YMM_HI mismatch"
+                );
+            }
+        }
     }
 }
