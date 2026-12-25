@@ -1,0 +1,25 @@
+[workspace]
+members = [".", "crates/wire-simd", "crates/wire-dllhost"]
+resolver = "2"
+
+[package]
+name = "wire"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-only"
+description = "ProsceniaWIRE: headless no-JIT AMD64 PE32+ interpreter and Win64 DLL runtime for Proscenia"
+
+[dependencies]
+iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+libc = "0.2"
+rustc_apfloat = "0.2.3"
+wire-simd = { path = "crates/wire-simd" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = true
+
+[profile.release.package.wire-simd]
+codegen-units = 1

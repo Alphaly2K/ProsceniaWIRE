@@ -1,0 +1,60 @@
+# Third-Party Notices
+
+ProsceniaWIRE is licensed LGPL-2.1-only (see LICENSE). It is derived from
+Alphaly2K/wire (https://github.com/Alphaly2K/wire, base commit
+0ab97ef92dc7766582f5e497d3dd6cfede367ec5, LGPL-2.1-only), trimmed to the
+headless AMD64 PE32+ interpreter and `wire-dllhost` C11 DLL host runtime.
+
+This file records the origin, version, and license of third-party code and
+dependencies retained by this repository. License texts are preserved in
+`licenses/third-party/` and `third_party/`. Include these notices and license
+texts with binary redistributions; linking rather than copying source does not
+remove license notice obligations.
+
+## Build dependencies (linked, not distributed as source)
+
+- `iced-x86` 1.21.0 (MIT) — x86-64 decoder (`decoder` and `instr_info` features
+  only; no assembler or runtime machine-code generation).
+  https://github.com/icedland/iced
+  Source commit: c50f29b7bc305696895c075f3fc7719751426b12.
+  Copyright (C) 2018-present iced project and contributors.
+  License preserved in `licenses/third-party/iced-x86-1.21.0-MIT.txt`.
+- `lazy_static` 1.5.1 (MIT OR Apache-2.0; MIT selected) — `iced-x86` transitive
+  dependency. https://github.com/rust-lang-nursery/lazy-static.rs
+  License preserved in `licenses/third-party/lazy_static-1.5.1-MIT.txt`.
+- `libc` 0.2.192 (MIT OR Apache-2.0) — host OS bindings.
+  https://github.com/rust-lang/libc
+- `rustc_apfloat` 0.2.3+llvm-462a31f5a5ab (Apache-2.0 WITH LLVM-exception) —
+  pure Rust software floating-point arithmetic, including x87 extended precision.
+  https://github.com/rust-lang/rustc_apfloat
+- `smallvec` 1.16.7 (MIT OR Apache-2.0) — transitive dependency of
+  `rustc_apfloat`. https://github.com/servo/rust-smallvec
+- `bitflags` 2.13.2 (MIT OR Apache-2.0) — transitive dependency of
+  `rustc_apfloat`. https://github.com/bitflags/bitflags
+- System `libiconv` (platform-provided) — CP932/UTF-8/Windows-1252 conversion,
+  dynamically linked from the host OS rather than vendored.
+  https://www.gnu.org/software/libiconv/
+
+## Retained adapted source provenance
+
+- Wine 10.0, commit `b073859675060c9211fcbccfd90e4e87520dc2c2`
+  (https://github.com/wine-mirror/wine), LGPL-2.1-or-later; LGPL 2.1 selected.
+  Original COPYING.LIB, provenance README, and retained reference snapshot are
+  preserved in `third_party/wine-10.0/`:
+  - `dlls/ntdll/version.c` — version-check logic adapted into
+    `src/win32/kernel/version.rs` and `src/win32/x64/version.rs`.
+
+- Hangover, commit `56e385b7ff490edd281b288f420677093563560b`
+  (https://github.com/AndreRH/hangover) and its pinned `AndreRH/wine` submodule
+  commit `3ea3a14941b6a122b892c84141ce9662c008081e`, LGPL-2.1-or-later; LGPL 2.1
+  selected. Original COPYING.LIB, provenance README, and retained excerpts are
+  preserved in `third_party/hangover/`:
+  - `win32u/defwnd.c` (`geometry.c`, `windowpos.c`) — Copyright 1993, 1996
+    Alexandre Julliard, 1995 Alex Korobka, 2022 Jacek Caban for CodeWeavers.
+    Nonclient frame geometry and default window positioning adapted into
+    `src/win32/user/geometry.rs` and `src/x64/runtime/user/window/position.rs`.
+  - `input.c` — keyboard layout / virtual-key helpers adapted into
+    `src/win32/user/keyboard_layout.rs`.
+
+No Wine C code, Wine server, native graphics backend, or Unicorn emulator code
+is built or linked in ProsceniaWIRE.

@@ -1,0 +1,14 @@
+[package]
+name = "wire-dllhost"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-only"
+publish = false
+description = "Pure C11 ABI PE32+ DLL host wrapper over ProsceniaWIRE Process64"
+
+[lib]
+name = "wire_dllhost"
+crate-type = ["cdylib"]
+
+[dependencies]
+wire = { path = "../.." }
