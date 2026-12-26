@@ -869,3 +869,161 @@ fn background_thread_return_during_nested_host_call_does_not_spin() {
     assert_eq!(outer_out, Outcome::Returned(0x1234));
     assert_eq!(ret1, 0x1234);
 }
+
+#[test]
+fn worker_nested_host_call_parks_outer_thread1_return_and_restores_owner_on_budget() {
+    use wire::x64::process::{Outcome, Process64};
+    // PE64 DLL:
+    // - DllMain (.text+0x00): returns 1.
+    // - Export `main_spawn_yield(rcx=cb_addr)` (.text+0x10): spawns worker_proc(cb_addr)
+    //   at .text+0x50, calls SwitchToThread (so worker starts and enters cb_addr), then
+    //   returns 0x5555 to outer RETURN sentinel.
+    // - `worker_proc(rcx=cb_addr)` (.text+0x50): calls rcx (cb_addr), returns 0.
+    // - Export `nested_yield()` (.text+0x60): calls SwitchToThread (allowing thread 1 to
+    //   reach outer RETURN while depth=2 is owned by worker tid=2!), then returns 0x1234.
+    // - Export `nested_spin_yield()` (.text+0x80): calls SwitchToThread then loops so a
+    //   tiny budget forces Outcome::Budget while another thread may run, verifying
+    //   end_host_call cleanly restores owner thread identity without corrupting contexts.
+    let mut b = fixture();
+    put16(&mut b, 0x96, 0x2002); // DLL
+    // Export directory at RVA 0x1100 (file 0x300)
+    put32(&mut b, 0x98 + 112, 0x1100);
+    put32(&mut b, 0x98 + 116, 0x100);
+    put32(&mut b, 0x300 + 16, 1);
+    put32(&mut b, 0x300 + 20, 3);
+    put32(&mut b, 0x300 + 24, 3);
+    put32(&mut b, 0x300 + 28, 0x1130);
+    put32(&mut b, 0x300 + 32, 0x1140);
+    put32(&mut b, 0x300 + 36, 0x1150);
+    put32(&mut b, 0x330, 0x1010); // main_spawn_yield
+    put32(&mut b, 0x334, 0x1060); // nested_yield
+    put32(&mut b, 0x338, 0x1080); // nested_spin_yield
+    put32(&mut b, 0x340, 0x1160);
+    put32(&mut b, 0x344, 0x1174);
+    put32(&mut b, 0x348, 0x1184);
+    put16(&mut b, 0x350, 0);
+    put16(&mut b, 0x352, 1);
+    put16(&mut b, 0x354, 2);
+    b[0x360..0x371].copy_from_slice(b"main_spawn_yield\0");
+    b[0x374..0x381].copy_from_slice(b"nested_yield\0");
+    b[0x384..0x396].copy_from_slice(b"nested_spin_yield\0");
+
+    // Import directory at RVA 0x1200 (file 0x400): kernel32.dll!CreateThread & SwitchToThread
+    put32(&mut b, 0x98 + 120, 0x1200);
+    put32(&mut b, 0x98 + 124, 40);
+    put32(&mut b, 0x400, 0x1230);
+    put32(&mut b, 0x40c, 0x1260);
+    put32(&mut b, 0x410, 0x1248);
+    put64(&mut b, 0x430, 0x1270);
+    put64(&mut b, 0x438, 0x1284);
+    put64(&mut b, 0x448, 0x1270); // IAT[0] RVA 0x1248 -> CreateThread
+    put64(&mut b, 0x450, 0x1284); // IAT[1] RVA 0x1250 -> SwitchToThread
+    b[0x460..0x46d].copy_from_slice(b"kernel32.dll\0");
+    b[0x472..0x47f].copy_from_slice(b"CreateThread\0");
+    b[0x486..0x495].copy_from_slice(b"SwitchToThread\0");
+
+    // 0x00: DllMain -> mov eax, 1; ret
+    b[0x200..0x206].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]);
+
+    // 0x10 (RVA 0x1010): main_spawn_yield(rcx=cb_addr)
+    //   sub rsp, 0x38
+    //   mov r9, rcx (parameter = cb_addr)
+    //   xor ecx, ecx
+    //   xor edx, edx
+    //   lea r8, [rip + disp -> 0x1050]
+    //   mov qword [rsp+0x20], 0
+    //   mov qword [rsp+0x28], 0
+    //   call [IAT[0]=CreateThread]
+    //   call [IAT[1]=SwitchToThread]
+    //   mov eax, 0x5555
+    //   add rsp, 0x38
+    //   ret
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38,
+        0x49, 0x89, 0xc9, // mov r9, rcx
+        0x31, 0xc9,
+        0x31, 0xd2,
+        0x4c, 0x8d, 0x05, 0, 0, 0, 0,
+    ];
+    let lea_next = 0x1010u32 + code.len() as u32;
+    let lea_len = code.len();
+    code[lea_len - 4..lea_len].copy_from_slice(&(0x1050i32 - lea_next as i32).to_le_bytes());
+    code.extend_from_slice(&[
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0,
+        0x48, 0xc7, 0x44, 0x24, 0x28, 0, 0, 0, 0,
+        0xff, 0x15, 0, 0, 0, 0,
+    ]);
+    let ct_next = 0x1010u32 + code.len() as u32;
+    let ct_len = code.len();
+    code[ct_len - 4..ct_len].copy_from_slice(&(0x1248i32 - ct_next as i32).to_le_bytes());
+    code.extend_from_slice(&[0xff, 0x15, 0, 0, 0, 0]);
+    let sw_next = 0x1010u32 + code.len() as u32;
+    let sw_len = code.len();
+    code[sw_len - 4..sw_len].copy_from_slice(&(0x1250i32 - sw_next as i32).to_le_bytes());
+    code.extend_from_slice(&[0xb8, 0x55, 0x55, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x38, 0xc3]);
+    assert!(code.len() <= 0x40);
+    b[0x210..0x210 + code.len()].copy_from_slice(&code);
+
+    // 0x50 (RVA 0x1050): worker_proc(rcx=cb_addr): sub rsp, 0x28; call rcx; xor eax, eax; add rsp, 0x28; ret
+    b[0x250..0x25d].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x28, 0xff, 0xd1, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+    ]);
+
+    // 0x60 (RVA 0x1060): nested_yield(): sub rsp, 0x28; call [IAT[1]=SwitchToThread]; mov eax, 0x1234; add rsp, 0x28; ret
+    let mut ny = vec![0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0, 0, 0, 0];
+    let ny_sw = 0x1060u32 + ny.len() as u32;
+    ny[6..10].copy_from_slice(&(0x1250i32 - ny_sw as i32).to_le_bytes());
+    ny.extend_from_slice(&[0xb8, 0x34, 0x12, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    b[0x260..0x260 + ny.len()].copy_from_slice(&ny);
+
+    // 0x80 (RVA 0x1080): nested_spin_yield(): sub rsp, 0x28; call [IAT[1]=SwitchToThread]; jmp self
+    let mut nsy = vec![0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0, 0, 0, 0];
+    let nsy_sw = 0x1080u32 + nsy.len() as u32;
+    nsy[6..10].copy_from_slice(&(0x1250i32 - nsy_sw as i32).to_le_bytes());
+    nsy.extend_from_slice(&[0xeb, 0xfe]); // jmp $
+    b[0x280..0x280 + nsy.len()].copy_from_slice(&nsy);
+
+    let path = std::env::temp_dir().join(format!("wire-worker-nested-{}.dll", std::process::id()));
+    std::fs::write(&path, &b).unwrap();
+    let mut proc = Process64::load(&path, true).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(proc.run(10_000).unwrap(), Outcome::Returned(1));
+
+    let main_spawn_yield = proc.find_export("main_spawn_yield").unwrap();
+    let nested_yield = proc.find_export("nested_yield").unwrap();
+    let nested_spin_yield = proc.find_export("nested_spin_yield").unwrap();
+    let cb_stub = proc.register_host_callback().unwrap();
+
+    // Depth-1 host call on tid=1 spawns tid=2 and yields -> tid=2 hits cb_stub!
+    let saved1 = proc
+        .begin_host_call(main_spawn_yield, &[cb_stub], &[0; 4], 0)
+        .unwrap();
+    assert_eq!(proc.run(100_000).unwrap(), Outcome::HostCallback(cb_stub));
+
+    // First, test budget-abort during depth-2 on tid=2: must cleanly restore tid=2 without clobbering tid=1.
+    let saved_abort = proc
+        .begin_host_call(nested_spin_yield, &[], &[0; 4], 0)
+        .unwrap();
+    let work_a = proc.cpu.work;
+    assert_eq!(proc.run(work_a + 500).unwrap(), Outcome::Budget);
+    let _ = proc.end_host_call(saved_abort);
+
+    // Next, depth-2 nested_yield on tid=2 switches to tid=1, tid=1 reaches outer RETURN
+    // and parks cleanly while tid=2 finishes depth-2 and returns 0x1234!
+    let saved2 = proc
+        .begin_host_call(nested_yield, &[], &[0; 4], 0)
+        .unwrap();
+    let work_b = proc.cpu.work;
+    let nested_out = proc.run(work_b + 100_000).unwrap();
+    let (ret2, _) = proc.end_host_call(saved2);
+    assert_eq!(nested_out, Outcome::Returned(0x1234));
+    assert_eq!(ret2, 0x1234);
+
+    // Complete worker's callback -> tid=2 exits -> parked tid=1 immediately returns 0x5555!
+    proc.complete_host_callback(ret2, 0, 0).unwrap();
+    let work_c = proc.cpu.work;
+    let outer_out = proc.run(work_c + 100_000).unwrap();
+    let (ret1, _) = proc.end_host_call(saved1);
+    assert_eq!(outer_out, Outcome::Returned(0x5555));
+    assert_eq!(ret1, 0x5555);
+}

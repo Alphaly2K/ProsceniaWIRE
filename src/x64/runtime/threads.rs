@@ -198,6 +198,12 @@ impl Runtime64 {
     pub(crate) fn active_thread(&self) -> u64 {
         self.threads.active
     }
+    pub(crate) fn thread_exited(&self, id: u64) -> bool {
+        self.threads
+            .entries
+            .get(&id)
+            .is_some_and(|t| t.exit.is_some())
+    }
     pub(crate) fn active_suspended(&self) -> bool {
         self.threads.entries[&self.threads.active].suspended != 0
     }
@@ -350,7 +356,7 @@ impl Runtime64 {
     pub(super) fn block(&mut self, reason: Block) -> Result<(), String> {
         self.threads.block(reason)
     }
-    pub(super) fn unblock(&mut self) {
+    pub(crate) fn unblock(&mut self) {
         self.threads
             .entries
             .get_mut(&self.threads.active)

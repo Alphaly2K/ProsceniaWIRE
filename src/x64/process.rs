@@ -23,6 +23,10 @@ const HOST_CALLBACK_SIZE: u64 = 16 * 1024 * 1024;
 const HOST_CALLBACK_END: u64 = HOST_CALLBACK_BASE + HOST_CALLBACK_SIZE;
 const HOST_CALLBACK_STRIDE: u64 = 16;
 #[inline]
+fn is_nested_host_return(rip: u64) -> bool {
+    rip >= HOST_NESTED_RETURN_BASE && rip < RETURN + PAGE
+}
+#[inline]
 fn is_sentinel_range(start: u64, end: u64) -> bool {
     (start < RETURN + PAGE && end > RETURN)
         || (start < HOST_CALLBACK_END && end > HOST_CALLBACK_BASE)
@@ -257,6 +261,7 @@ pub struct Process64 {
     phase_timers: Option<PhaseTimers>,
     interp_profile: Option<InterpProfile>,
     host_return_pc: u64,
+    host_call_owner: Option<u64>,
     host_call_depth: usize,
     host_callbacks: Vec<bool>,
     next_host_callback: u64,
@@ -628,6 +633,7 @@ impl Process64 {
             phase_timers: PhaseTimers::from_env(),
             interp_profile: InterpProfile::from_env(),
             host_return_pc: RETURN,
+            host_call_owner: None,
             host_call_depth: 0,
             host_callbacks: Vec::new(),
             next_host_callback: HOST_CALLBACK_BASE,
@@ -767,32 +773,74 @@ impl Process64 {
         }
         Ok(())
     }
+    #[inline]
+    fn is_waiting_for_host_unwind(
+        &self,
+        tid: u64,
+        rip: u64,
+        exit_code: Option<u32>,
+        calls_empty: bool,
+    ) -> bool {
+        if rip == RETURN {
+            tid == 1 && exit_code.is_none() && calls_empty && self.host_return_pc != RETURN
+        } else if is_nested_host_return(rip) {
+            rip != self.host_return_pc || self.host_call_owner != Some(tid)
+        } else {
+            false
+        }
+    }
+    #[inline]
+    fn context_blocked_by_host_or_loader(&self, tid: u64, context: &Context) -> bool {
+        let loader_blocked = (context.current.notify
+            || !context.started
+            || context
+                .callbacks
+                .iter()
+                .any(|frame| frame.loader_parent.is_some()))
+            && self.loader_owner.is_some_and(|owner| owner != tid);
+        loader_blocked
+            || self.is_waiting_for_host_unwind(
+                tid,
+                context.cpu.rip,
+                context.exit_code,
+                context.calls.is_empty(),
+            )
+    }
     fn schedule(&mut self, finished: bool, budget: u64) -> Result<(), String> {
         self.accept_threads()?;
         let id = self.runtime.active_thread();
         let retired = self.cpu.retired;
+        let priority_owner = (self.host_call_depth >= 2)
+            .then_some(self.host_call_owner)
+            .flatten();
         // Fast path: when staying on the current thread, avoid cloning Cpu64/String
         // and round-tripping through `self.contexts` (called every 10k instructions).
         if !finished && !self.scheduling {
             let mut next_other = None;
-            for (&cand, context) in self
-                .contexts
-                .range((id + 1)..)
-                .chain(self.contexts.range(..id))
-            {
-                if (context.current.notify
-                    || !context.started
-                    || context
-                        .callbacks
-                        .iter()
-                        .any(|frame| frame.loader_parent.is_some()))
-                    && self.loader_owner.is_some_and(|owner| owner != cand)
-                {
-                    continue;
+            if let Some(owner) = priority_owner {
+                if owner != id {
+                    if let Some(context) = self.contexts.get(&owner) {
+                        if !self.context_blocked_by_host_or_loader(owner, context)
+                            && self.runtime.thread_runnable(owner, &self.memory)?
+                        {
+                            next_other = Some(owner);
+                        }
+                    }
                 }
-                if self.runtime.thread_runnable(cand, &self.memory)? {
-                    next_other = Some(cand);
-                    break;
+            }
+            if next_other.is_none() {
+                for (&cand, context) in self
+                    .contexts
+                    .range((id + 1)..)
+                    .chain(self.contexts.range(..id))
+                {
+                    if self.context_blocked_by_host_or_loader(cand, context) {
+                        continue;
+                    }
+                    if self.runtime.thread_runnable(cand, &self.memory)? {
+                        next_other = Some(cand);
+                        break;
+                    }
                 }
             }
             if let Some(next) = next_other {
@@ -830,13 +878,19 @@ impl Process64 {
                 self.scheduling = false;
                 return Ok(());
             }
-            let current_blocked_by_loader = (self.current.notify
+            let current_blocked = ((self.current.notify
                 || self
                     .callbacks
                     .iter()
                     .any(|frame| frame.loader_parent.is_some()))
-                && self.loader_owner.is_some_and(|owner| owner != id);
-            if !current_blocked_by_loader && self.runtime.thread_runnable(id, &self.memory)? {
+                && self.loader_owner.is_some_and(|owner| owner != id))
+                || self.is_waiting_for_host_unwind(
+                    id,
+                    self.cpu.rip,
+                    self.exit_code,
+                    self.calls.is_empty(),
+                );
+            if !current_blocked && self.runtime.thread_runnable(id, &self.memory)? {
                 self.quantum_start = self.cpu.work;
                 return Ok(());
             }
@@ -855,22 +909,25 @@ impl Process64 {
         }
         self.scheduling = true;
         loop {
-            // Stable round robin, including a single runnable thread.
-            let ids: Vec<_> = self
+            // Stable round robin, with priority wakeup for the active nested host-call owner.
+            let mut ids: Vec<_> = Vec::with_capacity(self.contexts.len());
+            if let Some(owner) = priority_owner {
+                if self.contexts.contains_key(&owner) {
+                    ids.push(owner);
+                }
+            }
+            for cand in self
                 .contexts
                 .range((id + 1)..)
                 .map(|(&id, _)| id)
                 .chain(self.contexts.range(..=id).map(|(&id, _)| id))
-                .collect();
+            {
+                if Some(cand) != priority_owner {
+                    ids.push(cand);
+                }
+            }
             for next in ids {
-                if (self.contexts[&next].current.notify
-                    || !self.contexts[&next].started
-                    || self.contexts[&next]
-                        .callbacks
-                        .iter()
-                        .any(|frame| frame.loader_parent.is_some()))
-                    && self.loader_owner.is_some_and(|owner| owner != next)
-                {
+                if self.context_blocked_by_host_or_loader(next, &self.contexts[&next]) {
                     continue;
                 }
                 if !self.runtime.thread_runnable(next, &self.memory)? {
@@ -1197,18 +1254,27 @@ impl Process64 {
                 }
                 continue;
             }
-            if self.cpu.rip == self.host_return_pc && self.host_return_pc != RETURN {
-                return Ok(Outcome::Returned(self.cpu.regs[0]));
+            if is_nested_host_return(self.cpu.rip) {
+                if self.cpu.rip == self.host_return_pc
+                    && self.host_call_owner == Some(self.runtime.active_thread())
+                {
+                    return Ok(Outcome::Returned(self.cpu.regs[0]));
+                }
+                // An outer nested host call completed while a deeper nested host call is
+                // active on the native host stack; park this thread until it unwinds.
+                self.schedule(false, budget)?;
+                continue;
             }
             if self.cpu.rip == RETURN {
                 if self.runtime.active_thread() == 1
                     && self.exit_code.is_none()
+                    && self.calls.is_empty()
                     && self.host_return_pc != RETURN
                 {
-                    return Err(format!(
-                        "unexpected outer RETURN sentinel during nested host call (expected {:#x})",
-                        self.host_return_pc
-                    ));
+                    // Outer depth-1 host call completed on thread 1 while a nested host call
+                    // is still active on another thread; park thread 1 until it unwinds.
+                    self.schedule(false, budget)?;
+                    continue;
                 }
                 if self.current.require_true && self.cpu.regs[0] as u32 == 0 {
                     return Err(format!(
@@ -1263,6 +1329,19 @@ impl Process64 {
                 match control {
                     Control::Returned => {
                         self.accept_threads()?;
+                        if self.host_call_depth >= 2 {
+                            if let Some(owner) = self.host_call_owner {
+                                if owner != self.runtime.active_thread()
+                                    && self
+                                        .contexts
+                                        .get(&owner)
+                                        .is_some_and(|ctx| !self.context_blocked_by_host_or_loader(owner, ctx))
+                                    && self.runtime.thread_runnable(owner, &self.memory)?
+                                {
+                                    self.schedule(false, budget)?;
+                                }
+                            }
+                        }
                     }
                     Control::Yielded | Control::Blocked => {
                         self.schedule(false, budget)?;
@@ -1272,15 +1351,7 @@ impl Process64 {
                         let active = self.runtime.active_thread();
                         let mut switched = false;
                         for (&id, context) in &self.contexts {
-                            if id == active
-                                || (context.current.notify
-                                    || !context.started
-                                    || context
-                                        .callbacks
-                                        .iter()
-                                        .any(|frame| frame.loader_parent.is_some()))
-                                    && self.loader_owner.is_some_and(|owner| owner != id)
-                            {
+                            if id == active || self.context_blocked_by_host_or_loader(id, context) {
                                 continue;
                             }
                             if self.runtime.thread_runnable(id, &self.memory)? {
@@ -1425,8 +1496,10 @@ impl Process64 {
                 // outside this tight loop, with the same budget/UI/quantum
                 // boundaries. Register segments also reject every interior
                 // gateway/sentinel before skipping these per-step checks.
+                let pin_owner = self.host_call_depth >= 2
+                    && self.host_call_owner == Some(self.runtime.active_thread());
                 let mut until = budget;
-                if !self.contexts.is_empty() {
+                if !self.contexts.is_empty() && !pin_owner {
                     until = until.min(self.quantum_start.saturating_add(10000));
                 }
                 let host_fp = self
@@ -1626,9 +1699,13 @@ impl Process64 {
                 }
                 loop_result?;
             }
+            let pin_owner = self.host_call_depth >= 2
+                && self.host_call_owner == Some(self.runtime.active_thread());
             if !self.scheduling
                 && ((native_call && self.runtime.active_suspended())
-                    || self.cpu.work - self.quantum_start >= 10000 && !self.contexts.is_empty())
+                    || (!pin_owner
+                        && self.cpu.work - self.quantum_start >= 10000
+                        && !self.contexts.is_empty()))
             {
                 let t_sched = self.phase_timers.as_ref().map(|_| Instant::now());
                 self.schedule(false, budget)?;

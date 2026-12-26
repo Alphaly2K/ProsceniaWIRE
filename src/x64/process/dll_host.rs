@@ -1,7 +1,7 @@
 //! Host-callable export invocation, zero-JIT guest-to-host callback trampolines,
 //! and guest memory marshaling for PE32+ DLLs.
 use super::{
-    Call, CallbackFrame, Outcome, Process64, HOST_CALLBACK_BASE, HOST_CALLBACK_END,
+    Call, CallbackFrame, Context, Outcome, Process64, HOST_CALLBACK_BASE, HOST_CALLBACK_END,
     HOST_CALLBACK_STRIDE, HOST_NESTED_RETURN_BASE, RETURN,
 };
 use crate::x64::cpu::Cpu64;
@@ -13,12 +13,17 @@ const MAX_HOST_CALL_DEPTH: usize = 200;
 /// Saved outer guest state across a host-initiated `begin_host_call` / `end_host_call` pair.
 /// Supports arbitrary nested re-entrancy when guest-to-host callbacks invoke `call_ex`.
 pub struct SavedHostCallFrame {
+    owner_thread: u64,
     cpu: Cpu64,
     current: Call,
     calls: VecDeque<Call>,
     callbacks: Vec<CallbackFrame>,
+    rsp: u64,
+    exit_code: Option<u32>,
     loader_owner: Option<u64>,
+    cleared_loader_owner: bool,
     host_return_pc: u64,
+    host_call_owner: Option<u64>,
 }
 
 /// Win64 x64 register and stack snapshot captured when guest RIP enters a host callback stub.
@@ -204,6 +209,8 @@ impl Process64 {
             pc
         };
 
+        let owner_thread = self.runtime.active_thread();
+        let cleared_loader_owner = self.loader_owner == Some(owner_thread);
         let new_call = Call {
             name: String::new(),
             target,
@@ -214,12 +221,17 @@ impl Process64 {
             parameter: 0,
         };
         let saved = SavedHostCallFrame {
+            owner_thread,
             cpu: self.cpu.clone(),
             current: std::mem::replace(&mut self.current, new_call),
             calls: std::mem::take(&mut self.calls),
             callbacks: std::mem::take(&mut self.callbacks),
+            rsp: self.rsp,
+            exit_code: self.exit_code,
             loader_owner: self.loader_owner,
+            cleared_loader_owner,
             host_return_pc: self.host_return_pc,
+            host_call_owner: self.host_call_owner,
         };
 
         let retired = self.cpu.retired;
@@ -230,7 +242,12 @@ impl Process64 {
 
         self.host_call_depth = new_depth;
         self.host_return_pc = return_pc;
-        self.loader_owner = None;
+        self.host_call_owner = Some(owner_thread);
+        self.exit_code = None;
+        if cleared_loader_owner {
+            self.loader_owner = None;
+        }
+        self.quantum_start = work;
         self.cpu = Cpu64::new(target, call_rsp);
         self.cpu.retired = retired;
         self.cpu.work = work;
@@ -270,15 +287,49 @@ impl Process64 {
         let retired = self.cpu.retired;
         let work = self.cpu.work;
 
+        let current_tid = self.runtime.active_thread();
+        if current_tid != saved.owner_thread {
+            // Preserve whichever cooperative thread was running when `run()` returned via
+            // error/budget/exit before switching active execution back to `saved.owner_thread`.
+            if !self.scheduling && !self.runtime.thread_exited(current_tid) {
+                self.contexts.insert(
+                    current_tid,
+                    Context {
+                        cpu: self.cpu.clone(),
+                        current: self.current.clone(),
+                        calls: std::mem::take(&mut self.calls),
+                        rsp: self.rsp,
+                        exit_code: self.exit_code,
+                        started: true,
+                        callbacks: std::mem::take(&mut self.callbacks),
+                    },
+                );
+            }
+            let _ = self.contexts.remove(&saved.owner_thread);
+            self.runtime.activate_thread(saved.owner_thread);
+            self.scheduling = false;
+        } else if self.scheduling {
+            let _ = self.contexts.remove(&saved.owner_thread);
+            self.scheduling = false;
+        }
+        // Clear any leftover blocking state on the restored owner thread if an inner call aborted.
+        self.runtime.unblock();
+
         self.cpu = saved.cpu;
         self.cpu.retired = retired;
         self.cpu.work = work;
         self.current = saved.current;
         self.calls = saved.calls;
         self.callbacks = saved.callbacks;
-        self.loader_owner = saved.loader_owner;
+        self.rsp = saved.rsp;
+        self.exit_code = saved.exit_code;
+        if saved.cleared_loader_owner {
+            self.loader_owner = saved.loader_owner;
+        }
         self.host_return_pc = saved.host_return_pc;
+        self.host_call_owner = saved.host_call_owner;
         self.host_call_depth = self.host_call_depth.saturating_sub(1);
+        self.quantum_start = work;
         (ret_rax, ret_xmm0)
     }
 
