@@ -1896,6 +1896,38 @@ impl Memory {
     pub(crate) fn read_int_checked_slow(&self, addr: u64, size: usize) -> Result<u64, String> {
         self.read_int(addr, size)
     }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn read16_checked_slow(&self, addr: u64) -> Result<[u8; 16], String> {
+        let mut out = [0u8; 16];
+        self.read(addr, &mut out)?;
+        Ok(out)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn write16_noncode_slow(&mut self, addr: u64, val: &[u8; 16]) -> NoncodeStoreResult {
+        let base = addr & !(PAGE - 1);
+        let start = (addr - base) as usize;
+        if 16 > 4096 - start || Self::range(addr, 16).is_err() {
+            return NoncodeStoreResult::Bail;
+        }
+        self.diagnostic_data(3, addr, 16);
+        let Some(page) = self.pages.get_mut(&base) else {
+            return NoncodeStoreResult::Bail;
+        };
+        if page.generation != 0 {
+            return NoncodeStoreResult::Bail;
+        }
+        if let Err(e) = Self::check_page(page, base, addr, WRITE) {
+            return NoncodeStoreResult::Fault(e);
+        }
+        let ptr = page.data.as_mut_ptr();
+        page.data[start..start + 16].copy_from_slice(val);
+        if !BUILD_DIAGNOSTICS_V2 {
+            self.write_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
+        }
+        NoncodeStoreResult::Ok
+    }
     /// Single-lookup noncode store slow path for CheckedSegment.
     /// Returns `Bail` (without mutating memory or guard bits) for cross-page,
     /// unmapped, noncanonical, or code/formerly-code pages; returns `Fault` for

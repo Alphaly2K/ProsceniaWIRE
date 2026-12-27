@@ -8,17 +8,17 @@ use rustc_apfloat::ieee::{Double, Single};
 use rustc_apfloat::{Float, Round};
 
 pub(super) const FIRST: u8 = 45;
-const ARITHMETIC: u8 = FIRST;
-const CONVERT: u8 = FIRST + 1;
+pub(super) const ARITHMETIC: u8 = FIRST;
+pub(super) const CONVERT: u8 = FIRST + 1;
 const TO_INTEGER: u8 = FIRST + 2;
-const FROM_INTEGER: u8 = FIRST + 3;
-const COMPARE: u8 = FIRST + 4;
+pub(super) const FROM_INTEGER: u8 = FIRST + 3;
+pub(super) const COMPARE: u8 = FIRST + 4;
 const SQRT: u8 = FIRST + 5;
 const PREDICATE: u8 = FIRST + 6;
 pub(super) const PACKED_FIRST: u8 = FIRST + 7;
 const PACKED_ARITHMETIC: u8 = PACKED_FIRST;
 const PACKED_CONVERT: u8 = PACKED_FIRST + 1;
-const XMM: u8 = 32;
+pub(super) const XMM: u8 = 32;
 
 pub(super) fn supports(m: M) -> bool {
     matches!(

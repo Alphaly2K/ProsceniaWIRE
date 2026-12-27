@@ -593,7 +593,37 @@ const OP_FUSED_CMP32_M0_JCC: u8 = 104;
 const OP_FUSED_CMP8_M0_JCC: u8 = 105;
 const OP_FUSED_TEST8_MI_JCC: u8 = 106;
 const OP_FUSED_TEST32_MI_JCC: u8 = 107;
-const OP_EXT: u8 = 108;
+// Wave 2: hot ALU-mem + sign-ext loads + scalar FP & legacy 128-bit SSE ops:
+const OP_ADD64_RM: u8 = 108;
+const OP_ADD32_RM: u8 = 109;
+const OP_SUB64_RM: u8 = 110;
+const OP_SUB32_RM: u8 = 111;
+const OP_LOAD8S64: u8 = 112;
+const OP_LOAD16S64: u8 = 113;
+const OP_MOVSS_RR: u8 = 114;
+const OP_MOVSS_RM: u8 = 115;
+const OP_MOVSS_MR: u8 = 116;
+const OP_MOVSD_RR: u8 = 117;
+const OP_MOVSD_RM: u8 = 118;
+const OP_MOVSD_MR: u8 = 119;
+const OP_MOV128_RR: u8 = 120;
+const OP_MOV128_RM: u8 = 121;
+const OP_MOV128_MR: u8 = 122;
+const OP_XOR128_RR: u8 = 123;
+const OP_AND128_RR: u8 = 124;
+const OP_OR128_RR: u8 = 125;
+const OP_MOVD_XR: u8 = 126;
+const OP_MOVD_RX: u8 = 127;
+const OP_MOVQ_XR: u8 = 128;
+const OP_MOVQ_RX: u8 = 129;
+const OP_MOVQ_XX: u8 = 130;
+const OP_FP_BIN_SS_RR: u8 = 131;
+const OP_FP_BIN_SS_RM: u8 = 132;
+const OP_FP_BIN_SD_RR: u8 = 133;
+const OP_FP_BIN_SD_RM: u8 = 134;
+const OP_FP_UCOMI_RR: u8 = 135;
+const OP_FP_CVT_RR: u8 = 136;
+const OP_EXT: u8 = 137;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -659,6 +689,96 @@ fn compile_fast_op(ir: &ScalarIr, fallbacks: &mut Vec<ScalarIr>) -> FastOp {
     let op = ir.opcode >> 2;
     let tc = ir.opcode & 3; // 0=8, 1=16, 2=32, 3=64
     let len = ir.len;
+    if !ir.is_scalar() {
+        let vop = ir.opcode >> 2;
+        let tc = ir.opcode & 3;
+        let is_xmm = |r: u8| (32..48).contains(&r);
+        match vop {
+            vector::MOVE => {
+                if is_xmm(ir.dst) && is_xmm(ir.src) {
+                    return FastOp { op: OP_MOV128_RR, regs: (ir.dst - 32) | ((ir.src - 32) << 4), aux: 0, len, d32: 0, val: 0 };
+                } else if is_xmm(ir.dst) && ir.src == MEMORY && is_base_disp(ir) {
+                    return FastOp { op: OP_MOV128_RM, regs: (ir.dst - 32) | (ir.base << 4), aux: ir.aux & vector::ALIGNED, len, d32: ir.displacement as i32, val: 0 };
+                } else if is_xmm(ir.dst) && ir.src == MEMORY && is_abs_mem(ir) {
+                    return FastOp { op: OP_MOV128_RM, regs: ir.dst - 32, aux: (ir.aux & vector::ALIGNED) | 4, len, d32: 0, val: ir.displacement };
+                } else if ir.dst == MEMORY && is_xmm(ir.src) && is_base_disp(ir) {
+                    return FastOp { op: OP_MOV128_MR, regs: ir.base | ((ir.src - 32) << 4), aux: ir.aux & vector::ALIGNED, len, d32: ir.displacement as i32, val: 0 };
+                }
+            }
+            vector::SCALAR_MOVE => {
+                let is_sd = tc == 3;
+                if is_xmm(ir.dst) && is_xmm(ir.src) {
+                    let fop = if is_sd { OP_MOVSD_RR } else { OP_MOVSS_RR };
+                    return FastOp { op: fop, regs: (ir.dst - 32) | ((ir.src - 32) << 4), aux: 0, len, d32: 0, val: 0 };
+                } else if is_xmm(ir.dst) && ir.src == MEMORY && is_base_disp(ir) {
+                    let fop = if is_sd { OP_MOVSD_RM } else { OP_MOVSS_RM };
+                    return FastOp { op: fop, regs: (ir.dst - 32) | (ir.base << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
+                } else if is_xmm(ir.dst) && ir.src == MEMORY && is_abs_mem(ir) {
+                    let fop = if is_sd { OP_MOVSD_RM } else { OP_MOVSS_RM };
+                    return FastOp { op: fop, regs: ir.dst - 32, aux: 4, len, d32: 0, val: ir.displacement };
+                } else if ir.dst == MEMORY && is_xmm(ir.src) && is_base_disp(ir) {
+                    let fop = if is_sd { OP_MOVSD_MR } else { OP_MOVSS_MR };
+                    return FastOp { op: fop, regs: ir.base | ((ir.src - 32) << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
+                }
+            }
+            vector::TRANSFER => {
+                let is_q = tc == 3;
+                if is_xmm(ir.dst) && ir.src < 16 {
+                    let fop = if is_q { OP_MOVQ_XR } else { OP_MOVD_XR };
+                    return FastOp { op: fop, regs: (ir.dst - 32) | (ir.src << 4), aux: 0, len, d32: 0, val: 0 };
+                } else if ir.dst < 16 && is_xmm(ir.src) {
+                    let fop = if is_q { OP_MOVQ_RX } else { OP_MOVD_RX };
+                    return FastOp { op: fop, regs: ir.dst | ((ir.src - 32) << 4), aux: 0, len, d32: 0, val: 0 };
+                } else if is_q && is_xmm(ir.dst) && is_xmm(ir.src) {
+                    return FastOp { op: OP_MOVQ_XX, regs: (ir.dst - 32) | ((ir.src - 32) << 4), aux: 0, len, d32: 0, val: 0 };
+                } else if is_xmm(ir.dst) && ir.src == MEMORY && is_base_disp(ir) {
+                    let fop = if is_q { OP_MOVSD_RM } else { OP_MOVSS_RM };
+                    return FastOp { op: fop, regs: (ir.dst - 32) | (ir.base << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
+                } else if ir.dst == MEMORY && is_xmm(ir.src) && is_base_disp(ir) {
+                    let fop = if is_q { OP_MOVSD_MR } else { OP_MOVSS_MR };
+                    return FastOp { op: fop, regs: ir.base | ((ir.src - 32) << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
+                }
+            }
+            vector::VXOR | vector::VAND | vector::VOR if is_xmm(ir.dst) && is_xmm(ir.src) => {
+                let fop = match vop {
+                    vector::VXOR => OP_XOR128_RR,
+                    vector::VAND => OP_AND128_RR,
+                    _ => OP_OR128_RR,
+                };
+                return FastOp { op: fop, regs: (ir.dst - 32) | ((ir.src - 32) << 4), aux: 0, len, d32: 0, val: 0 };
+            }
+            fp::ARITHMETIC if ir.aux < 4 && is_xmm(ir.dst) => {
+                let is_sd = tc == 3;
+                if is_xmm(ir.src) {
+                    let fop = if is_sd { OP_FP_BIN_SD_RR } else { OP_FP_BIN_SS_RR };
+                    return FastOp { op: fop, regs: (ir.dst - 32) | ((ir.src - 32) << 4), aux: ir.aux, len, d32: 0, val: 0 };
+                } else if ir.src == MEMORY && is_base_disp(ir) {
+                    let fop = if is_sd { OP_FP_BIN_SD_RM } else { OP_FP_BIN_SS_RM };
+                    return FastOp { op: fop, regs: (ir.dst - 32) | (ir.base << 4), aux: ir.aux, len, d32: ir.displacement as i32, val: 0 };
+                } else if ir.src == MEMORY && is_abs_mem(ir) {
+                    let fop = if is_sd { OP_FP_BIN_SD_RM } else { OP_FP_BIN_SS_RM };
+                    return FastOp { op: fop, regs: ir.dst - 32, aux: ir.aux | 4, len, d32: 0, val: ir.displacement };
+                }
+            }
+            fp::COMPARE if is_xmm(ir.dst) && is_xmm(ir.src) => {
+                let is_sd = tc == 3;
+                let aux = ((is_sd as u8) << 1) | (ir.aux & 1);
+                return FastOp { op: OP_FP_UCOMI_RR, regs: (ir.dst - 32) | ((ir.src - 32) << 4), aux, len, d32: 0, val: 0 };
+            }
+            fp::CONVERT if is_xmm(ir.dst) && is_xmm(ir.src) => {
+                let is_sd = tc == 3; // tc==3 means Cvtsd2ss (double src -> single dst)
+                return FastOp { op: OP_FP_CVT_RR, regs: (ir.dst - 32) | ((ir.src - 32) << 4), aux: is_sd as u8, len, d32: 0, val: 0 };
+            }
+            fp::FROM_INTEGER if is_xmm(ir.dst) && ir.src < 16 => {
+                let src_64 = tc == 3;
+                let dst_sd = ir.aux != 0;
+                let aux = 2 + ((src_64 as u8) << 1) + (dst_sd as u8);
+                return FastOp { op: OP_FP_CVT_RR, regs: (ir.dst - 32) | (ir.src << 4), aux, len, d32: 0, val: 0 };
+            }
+            _ => {}
+        }
+        return make_ext();
+    }
     match op {
         NOP => FastOp { op: OP_NOP, regs: 0, aux: 0, len, d32: 0, val: 0 },
         MOV => {
@@ -745,12 +865,16 @@ fn compile_fast_op(ir: &ScalarIr, fallbacks: &mut Vec<ScalarIr>) -> FastOp {
             make_ext()
         }
         SIGN_EXTEND => {
-            if ir.dst < 16 && tc == 3 && ir.aux == 2 {
-                if ir.src == MEMORY && is_base_disp(ir) {
+            if ir.dst < 16 && ir.src == MEMORY && is_base_disp(ir) && tc == 3 {
+                if ir.aux == 2 {
                     return FastOp { op: OP_LOAD32S, regs: ir.dst | (ir.base << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
-                } else if ir.src < 16 {
-                    return FastOp { op: OP_MOVSXD_RR, regs: ir.dst | (ir.src << 4), aux: 0, len, d32: 0, val: 0 };
+                } else if ir.aux == 1 {
+                    return FastOp { op: OP_LOAD16S64, regs: ir.dst | (ir.base << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
+                } else if ir.aux == 0 {
+                    return FastOp { op: OP_LOAD8S64, regs: ir.dst | (ir.base << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
                 }
+            } else if ir.dst < 16 && tc == 3 && ir.aux == 2 && ir.src < 16 {
+                return FastOp { op: OP_MOVSXD_RR, regs: ir.dst | (ir.src << 4), aux: 0, len, d32: 0, val: 0 };
             }
             make_ext()
         }
@@ -775,6 +899,9 @@ fn compile_fast_op(ir: &ScalarIr, fallbacks: &mut Vec<ScalarIr>) -> FastOp {
                     let fop = if tc == 3 { OP_ADD64_RI } else { OP_ADD32_RI };
                     let v = if tc == 3 { ir.immediate } else { ir.immediate as u32 as u64 };
                     return FastOp { op: fop, regs: ir.dst, aux: 0, len, d32: 0, val: v };
+                } else if ir.src == MEMORY && is_base_disp(ir) {
+                    let fop = if tc == 3 { OP_ADD64_RM } else { OP_ADD32_RM };
+                    return FastOp { op: fop, regs: ir.dst | (ir.base << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
                 }
             }
             make_ext()
@@ -788,6 +915,9 @@ fn compile_fast_op(ir: &ScalarIr, fallbacks: &mut Vec<ScalarIr>) -> FastOp {
                     let fop = if tc == 3 { OP_SUB64_RI } else { OP_SUB32_RI };
                     let v = if tc == 3 { ir.immediate } else { ir.immediate as u32 as u64 };
                     return FastOp { op: fop, regs: ir.dst, aux: 0, len, d32: 0, val: v };
+                } else if ir.src == MEMORY && is_base_disp(ir) {
+                    let fop = if tc == 3 { OP_SUB64_RM } else { OP_SUB32_RM };
+                    return FastOp { op: fop, regs: ir.dst | (ir.base << 4), aux: 0, len, d32: ir.displacement as i32, val: 0 };
                 }
             }
             make_ext()
@@ -1064,6 +1194,102 @@ unsafe fn tlb_write(write_tlb: *const Cell<TlbEntry>, addr: u64, size: usize, va
 }
 
 #[inline(always)]
+unsafe fn tlb_read16(read_tlb: *const Cell<TlbEntry>, addr: u64) -> Option<[u8; 16]> {
+    if BUILD_DIAGNOSTICS_V2 {
+        return None;
+    }
+    let base = addr & !4095;
+    let off = (addr & 4095) as usize;
+    if off <= 4096 - 16 {
+        let e = (*read_tlb.add(((base >> 12) as usize) & TLB_MASK)).get();
+        if e.base == base {
+            return Some((e.ptr.add(off) as *const [u8; 16]).read_unaligned());
+        }
+    }
+    None
+}
+
+#[inline(always)]
+unsafe fn tlb_write16(write_tlb: *const Cell<TlbEntry>, addr: u64, val: &[u8; 16]) -> bool {
+    if BUILD_DIAGNOSTICS_V2 {
+        return false;
+    }
+    let base = addr & !4095;
+    let off = (addr & 4095) as usize;
+    if off <= 4096 - 16 {
+        let e = (*write_tlb.add(((base >> 12) as usize) & TLB_MASK)).get();
+        if e.base == base {
+            (e.ptr.add(off) as *mut [u8; 16]).write_unaligned(*val);
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn fast_load16(
+    mem: &Memory,
+    read_tlb: *const Cell<TlbEntry>,
+    addr: u64,
+    err_out: &mut Option<String>,
+) -> Option<[u8; 16]> {
+    if let Some(v) = unsafe { tlb_read16(read_tlb, addr) } {
+        return Some(v);
+    }
+    fast_load16_slow(mem, addr, err_out)
+}
+
+#[cold]
+#[inline(never)]
+fn fast_load16_slow(
+    mem: &Memory,
+    addr: u64,
+    err_out: &mut Option<String>,
+) -> Option<[u8; 16]> {
+    match mem.read16_checked_slow(addr) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            *err_out = Some(e);
+            None
+        }
+    }
+}
+
+#[inline(always)]
+fn fast_store16(
+    mem: &mut Memory,
+    write_tlb: *const Cell<TlbEntry>,
+    addr: u64,
+    val: &[u8; 16],
+    index: usize,
+    err_out: &mut Option<String>,
+) -> FastExit {
+    if unsafe { tlb_write16(write_tlb, addr, val) } {
+        return FastExit::Ok;
+    }
+    fast_store16_slow(mem, addr, val, index, err_out)
+}
+
+#[cold]
+#[inline(never)]
+fn fast_store16_slow(
+    mem: &mut Memory,
+    addr: u64,
+    val: &[u8; 16],
+    index: usize,
+    err_out: &mut Option<String>,
+) -> FastExit {
+    match mem.write16_noncode_slow(addr, val) {
+        NoncodeStoreResult::Ok => FastExit::Ok,
+        NoncodeStoreResult::Bail => FastExit::Bail(index),
+        NoncodeStoreResult::Fault(e) => {
+            *err_out = Some(e);
+            FastExit::Fault(index)
+        }
+    }
+}
+
+#[inline(always)]
 fn fast_load(
     mem: &Memory,
     read_tlb: *const Cell<TlbEntry>,
@@ -1264,7 +1490,7 @@ impl CheckedSegment {
         let seg_bytes: u64 = instructions.iter().map(|ir| ir.len as u64).sum();
         let mixed = instructions.iter().any(|ir| !ir.is_scalar());
         let last_op = instructions.last().unwrap().opcode >> 2;
-        let kind = if mixed {
+        let kind = if mixed && BUILD_DIAGNOSTICS_V2 {
             SEG_KIND_MIXED
         } else if last_op == CALL {
             SEG_KIND_CALL
@@ -1273,7 +1499,7 @@ impl CheckedSegment {
         } else {
             SEG_KIND_NORMAL
         };
-        if mixed {
+        if mixed && BUILD_DIAGNOSTICS_V2 {
             return Some(Self {
                 pc,
                 bytes: seg_bytes,
@@ -2515,6 +2741,295 @@ impl CheckedSegment {
                         cpu.rip = op.val;
                     }
                 }
+                OP_ADD64_RM => {
+                    let addr = cpu.regs[r1].wrapping_add(op.d32 as i64 as u64);
+                    let Some(b) = fast_load(mem, read_tlb, addr, 8, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    let a = cpu.regs[r0];
+                    let res = a.wrapping_add(b);
+                    cpu.regs[r0] = res;
+                    if (flags_live & (1u32 << index)) != 0 {
+                        lf.set(LF_ADD64, a, b, res);
+                    }
+                }
+                OP_ADD32_RM => {
+                    let addr = cpu.regs[r1].wrapping_add(op.d32 as i64 as u64);
+                    let Some(b) = fast_load(mem, read_tlb, addr, 4, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    let a = cpu.regs[r0] as u32;
+                    let b = b as u32;
+                    let res = a.wrapping_add(b);
+                    cpu.regs[r0] = res as u64;
+                    if (flags_live & (1u32 << index)) != 0 {
+                        lf.set(LF_ADD32, a as u64, b as u64, res as u64);
+                    }
+                }
+                OP_SUB64_RM => {
+                    let addr = cpu.regs[r1].wrapping_add(op.d32 as i64 as u64);
+                    let Some(b) = fast_load(mem, read_tlb, addr, 8, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    let a = cpu.regs[r0];
+                    let res = a.wrapping_sub(b);
+                    cpu.regs[r0] = res;
+                    if (flags_live & (1u32 << index)) != 0 {
+                        lf.set(LF_SUB64, a, b, res);
+                    }
+                }
+                OP_SUB32_RM => {
+                    let addr = cpu.regs[r1].wrapping_add(op.d32 as i64 as u64);
+                    let Some(b) = fast_load(mem, read_tlb, addr, 4, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    let a = cpu.regs[r0] as u32;
+                    let b = b as u32;
+                    let res = a.wrapping_sub(b);
+                    cpu.regs[r0] = res as u64;
+                    if (flags_live & (1u32 << index)) != 0 {
+                        lf.set(LF_SUB32, a as u64, b as u64, res as u64);
+                    }
+                }
+                OP_LOAD8S64 => {
+                    let addr = cpu.regs[r1].wrapping_add(op.d32 as i64 as u64);
+                    let Some(v) = fast_load(mem, read_tlb, addr, 1, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    cpu.regs[r0] = v as i8 as i64 as u64;
+                }
+                OP_LOAD16S64 => {
+                    let addr = cpu.regs[r1].wrapping_add(op.d32 as i64 as u64);
+                    let Some(v) = fast_load(mem, read_tlb, addr, 2, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    cpu.regs[r0] = v as i16 as i64 as u64;
+                }
+                OP_MOVSS_RR => {
+                    let src = cpu.xmm[r1];
+                    cpu.xmm[r0][..4].copy_from_slice(&src[..4]);
+                }
+                OP_MOVSS_RM => {
+                    let addr = if op.aux & 4 != 0 { op.val } else { cpu.regs[r1].wrapping_add(op.d32 as i64 as u64) };
+                    let Some(v) = fast_load(mem, read_tlb, addr, 4, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    let mut x = [0u8; 16];
+                    x[..4].copy_from_slice(&(v as u32).to_le_bytes());
+                    cpu.xmm[r0] = x;
+                }
+                OP_MOVSS_MR => {
+                    let addr = cpu.regs[r0].wrapping_add(op.d32 as i64 as u64);
+                    let v = u32::from_le_bytes(cpu.xmm[r1][..4].try_into().unwrap()) as u64;
+                    let e = fast_store(mem, write_tlb, addr, 4, v, index, err_out);
+                    if !matches!(e, FastExit::Ok) {
+                        return e;
+                    }
+                }
+                OP_MOVSD_RR => {
+                    let src = cpu.xmm[r1];
+                    cpu.xmm[r0][..8].copy_from_slice(&src[..8]);
+                }
+                OP_MOVSD_RM => {
+                    let addr = if op.aux & 4 != 0 { op.val } else { cpu.regs[r1].wrapping_add(op.d32 as i64 as u64) };
+                    let Some(v) = fast_load(mem, read_tlb, addr, 8, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    let mut x = [0u8; 16];
+                    x[..8].copy_from_slice(&v.to_le_bytes());
+                    cpu.xmm[r0] = x;
+                }
+                OP_MOVSD_MR => {
+                    let addr = cpu.regs[r0].wrapping_add(op.d32 as i64 as u64);
+                    let v = u64::from_le_bytes(cpu.xmm[r1][..8].try_into().unwrap());
+                    let e = fast_store(mem, write_tlb, addr, 8, v, index, err_out);
+                    if !matches!(e, FastExit::Ok) {
+                        return e;
+                    }
+                }
+                OP_MOV128_RR => {
+                    cpu.xmm[r0] = cpu.xmm[r1];
+                }
+                OP_MOV128_RM => {
+                    let addr = if op.aux & 4 != 0 { op.val } else { cpu.regs[r1].wrapping_add(op.d32 as i64 as u64) };
+                    if (op.aux & 1) != 0 && (addr & 15) != 0 {
+                        *err_out = Some("unaligned AMD64 aligned vector access".into());
+                        return FastExit::Fault(index);
+                    }
+                    let Some(v) = fast_load16(mem, read_tlb, addr, err_out) else {
+                        return FastExit::Fault(index);
+                    };
+                    cpu.xmm[r0] = v;
+                }
+                OP_MOV128_MR => {
+                    let addr = cpu.regs[r0].wrapping_add(op.d32 as i64 as u64);
+                    if op.aux != 0 && (addr & 15) != 0 {
+                        *err_out = Some("unaligned AMD64 aligned vector access".into());
+                        return FastExit::Fault(index);
+                    }
+                    let val = cpu.xmm[r1];
+                    let e = fast_store16(mem, write_tlb, addr, &val, index, err_out);
+                    if !matches!(e, FastExit::Ok) {
+                        return e;
+                    }
+                }
+                OP_XOR128_RR => {
+                    let a = u128::from_ne_bytes(cpu.xmm[r0]);
+                    let b = u128::from_ne_bytes(cpu.xmm[r1]);
+                    cpu.xmm[r0] = (a ^ b).to_ne_bytes();
+                }
+                OP_AND128_RR => {
+                    let a = u128::from_ne_bytes(cpu.xmm[r0]);
+                    let b = u128::from_ne_bytes(cpu.xmm[r1]);
+                    cpu.xmm[r0] = (a & b).to_ne_bytes();
+                }
+                OP_OR128_RR => {
+                    let a = u128::from_ne_bytes(cpu.xmm[r0]);
+                    let b = u128::from_ne_bytes(cpu.xmm[r1]);
+                    cpu.xmm[r0] = (a | b).to_ne_bytes();
+                }
+                OP_MOVD_XR => {
+                    let mut x = [0u8; 16];
+                    x[..4].copy_from_slice(&(cpu.regs[r1] as u32).to_le_bytes());
+                    cpu.xmm[r0] = x;
+                }
+                OP_MOVD_RX => {
+                    cpu.regs[r0] = u32::from_le_bytes(cpu.xmm[r1][..4].try_into().unwrap()) as u64;
+                }
+                OP_MOVQ_XR => {
+                    let mut x = [0u8; 16];
+                    x[..8].copy_from_slice(&cpu.regs[r1].to_le_bytes());
+                    cpu.xmm[r0] = x;
+                }
+                OP_MOVQ_RX => {
+                    cpu.regs[r0] = u64::from_le_bytes(cpu.xmm[r1][..8].try_into().unwrap());
+                }
+                OP_MOVQ_XX => {
+                    let mut x = [0u8; 16];
+                    x[..8].copy_from_slice(&cpu.xmm[r1][..8]);
+                    cpu.xmm[r0] = x;
+                }
+                OP_FP_BIN_SS_RR | OP_FP_BIN_SS_RM => {
+                    let b = if op.op == OP_FP_BIN_SS_RR {
+                        u32::from_le_bytes(cpu.xmm[r1][..4].try_into().unwrap()) as u64
+                    } else {
+                        let addr = if op.aux & 4 != 0 { op.val } else { cpu.regs[r1].wrapping_add(op.d32 as i64 as u64) };
+                        let Some(v) = fast_load(mem, read_tlb, addr, 4, err_out) else {
+                            return FastExit::Fault(index);
+                        };
+                        v
+                    };
+                    if crate::simd::host::active() == 0 || (cpu.mxcsr & 0x1f80) != 0x1f80 {
+                        return FastExit::Bail(index);
+                    }
+                    let a = u32::from_le_bytes(cpu.xmm[r0][..4].try_into().unwrap()) as u64;
+                    let m = match op.aux & 3 {
+                        0 => M::Addss,
+                        1 => M::Subss,
+                        2 => M::Mulss,
+                        _ => M::Divss,
+                    };
+                    let Some(r) = crate::simd::host::try_arithmetic_f32(cpu.mxcsr, m, a, b) else {
+                        return FastExit::Bail(index);
+                    };
+                    cpu.xmm[r0][..4].copy_from_slice(&(r as u32).to_le_bytes());
+                }
+                OP_FP_BIN_SD_RR | OP_FP_BIN_SD_RM => {
+                    let b = if op.op == OP_FP_BIN_SD_RR {
+                        u64::from_le_bytes(cpu.xmm[r1][..8].try_into().unwrap())
+                    } else {
+                        let addr = if op.aux & 4 != 0 { op.val } else { cpu.regs[r1].wrapping_add(op.d32 as i64 as u64) };
+                        let Some(v) = fast_load(mem, read_tlb, addr, 8, err_out) else {
+                            return FastExit::Fault(index);
+                        };
+                        v
+                    };
+                    if crate::simd::host::active() == 0 || (cpu.mxcsr & 0x1f80) != 0x1f80 {
+                        return FastExit::Bail(index);
+                    }
+                    let a = u64::from_le_bytes(cpu.xmm[r0][..8].try_into().unwrap());
+                    let m = match op.aux & 3 {
+                        0 => M::Addss,
+                        1 => M::Subss,
+                        2 => M::Mulss,
+                        _ => M::Divss,
+                    };
+                    let Some(r) = crate::simd::host::try_arithmetic_f64(cpu.mxcsr, m, a, b) else {
+                        return FastExit::Bail(index);
+                    };
+                    cpu.xmm[r0][..8].copy_from_slice(&r.to_le_bytes());
+                }
+                OP_FP_UCOMI_RR => {
+                    if crate::simd::host::active() == 0 || (cpu.mxcsr & 0x1f80) != 0x1f80 {
+                        return FastExit::Bail(index);
+                    }
+                    let double = (op.aux & 2) != 0;
+                    let comi = (op.aux & 1) != 0;
+                    let ok = if double {
+                        let a = u64::from_le_bytes(cpu.xmm[r0][..8].try_into().unwrap());
+                        let b = u64::from_le_bytes(cpu.xmm[r1][..8].try_into().unwrap());
+                        let m = if comi { M::Comisd } else { M::Ucomisd };
+                        crate::simd::host::try_compare_f64(cpu.mxcsr, &mut cpu.rflags, m, a, b)
+                    } else {
+                        let a = u32::from_le_bytes(cpu.xmm[r0][..4].try_into().unwrap()) as u64;
+                        let b = u32::from_le_bytes(cpu.xmm[r1][..4].try_into().unwrap()) as u64;
+                        let m = if comi { M::Comiss } else { M::Ucomiss };
+                        crate::simd::host::try_compare_f32(cpu.mxcsr, &mut cpu.rflags, m, a, b)
+                    };
+                    if !ok {
+                        return FastExit::Bail(index);
+                    }
+                    lf.op = LF_NONE;
+                }
+                OP_FP_CVT_RR => {
+                    if crate::simd::host::active() == 0 || (cpu.mxcsr & 0x1f80) != 0x1f80 {
+                        return FastExit::Bail(index);
+                    }
+                    match op.aux {
+                        0 => {
+                            let s = u32::from_le_bytes(cpu.xmm[r1][..4].try_into().unwrap()) as u64;
+                            let Some(r) = crate::simd::host::try_cvt_f32_to_f64(cpu.mxcsr, s) else {
+                                return FastExit::Bail(index);
+                            };
+                            cpu.xmm[r0][..8].copy_from_slice(&r.to_le_bytes());
+                        }
+                        1 => {
+                            let s = u64::from_le_bytes(cpu.xmm[r1][..8].try_into().unwrap());
+                            let Some(r) = crate::simd::host::try_cvt_f64_to_f32(cpu.mxcsr, s) else {
+                                return FastExit::Bail(index);
+                            };
+                            cpu.xmm[r0][..4].copy_from_slice(&(r as u32).to_le_bytes());
+                        }
+                        2 => {
+                            let v = i64::from(cpu.regs[r1] as i32);
+                            let Some(r) = crate::simd::host::try_from_int_f32(cpu.mxcsr, v, false) else {
+                                return FastExit::Bail(index);
+                            };
+                            cpu.xmm[r0][..4].copy_from_slice(&(r as u32).to_le_bytes());
+                        }
+                        3 => {
+                            let v = i64::from(cpu.regs[r1] as i32);
+                            let Some(r) = crate::simd::host::try_from_int_f64(cpu.mxcsr, v, false) else {
+                                return FastExit::Bail(index);
+                            };
+                            cpu.xmm[r0][..8].copy_from_slice(&r.to_le_bytes());
+                        }
+                        4 => {
+                            let v = cpu.regs[r1] as i64;
+                            let Some(r) = crate::simd::host::try_from_int_f32(cpu.mxcsr, v, true) else {
+                                return FastExit::Bail(index);
+                            };
+                            cpu.xmm[r0][..4].copy_from_slice(&(r as u32).to_le_bytes());
+                        }
+                        _ => {
+                            let v = cpu.regs[r1] as i64;
+                            let Some(r) = crate::simd::host::try_from_int_f64(cpu.mxcsr, v, true) else {
+                                return FastExit::Bail(index);
+                            };
+                            cpu.xmm[r0][..8].copy_from_slice(&r.to_le_bytes());
+                        }
+                    }
+                }
                 _ => {
                     let e = self.execute_ext_op(cpu, mem, read_tlb, write_tlb, index, op.aux, lf, err_out);
                     if !matches!(e, FastExit::Ok) {
@@ -2545,6 +3060,32 @@ impl CheckedSegment {
     ) -> FastExit {
         let ir = &self.fallbacks[fb_idx as usize];
         let ir_op = ir.opcode >> 2;
+        if !ir.is_scalar() {
+            lf.materialize(cpu);
+            let is_store = ir.dst == MEMORY && !matches!(ir_op, LEA | CMP | TEST | JUMP | RETURN);
+            if is_store && !ir.checked_access(cpu, mem) {
+                return FastExit::Bail(index);
+            }
+            if BUILD_DIAGNOSTICS_V2 {
+                mem.diagnostic_operands(
+                    ir.dst == MEMORY
+                        || ir.src == MEMORY
+                        || (ir_op >= avx_ir::FIRST && avx_ir::has_memory(ir)),
+                );
+            }
+            let result = if ir_op >= avx_ir::FIRST {
+                ir.execute_avx_ir(cpu, mem)
+            } else if ir_op >= fp::FIRST {
+                ir.execute_fp_inline(cpu, mem)
+            } else {
+                ir.execute_vector_checked(cpu, mem)
+            };
+            if let Err(error) = result {
+                *err_out = Some(error);
+                return FastExit::Fault(index);
+            }
+            return FastExit::Ok;
+        }
         let bits = 8 << (ir.opcode & 3);
         let size = (bits / 8) as usize;
         let live_flags = (self.update_flags & (1u32 << index)) != 0;
@@ -2909,12 +3450,29 @@ impl CheckedSegment {
                 cpu.work += index as u64;
                 return Ok(());
             }
-            if let Err(error) = ir.execute_checked_scalar::<true>(cpu, mem) {
+            let result = if ir.is_scalar() {
+                ir.execute_checked_scalar::<true>(cpu, mem)
+            } else if op >= avx_ir::FIRST {
+                ir.execute_avx_ir(cpu, mem)
+            } else if op >= fp::FIRST {
+                ir.execute_fp_inline(cpu, mem)
+            } else {
+                ir.execute_vector_checked(cpu, mem)
+            };
+            if let Err(error) = result {
                 let skipped: u64 = bytes - (i.ip() - start_rip);
                 cpu.rip = cpu.rip.wrapping_sub(skipped);
                 cpu.retired += index as u64;
                 cpu.work += index as u64;
-                return Err(format!("{:#x} scalar IR opcode {}: {error}", cpu.rip, ir.opcode));
+                return Err(if ir.is_scalar() {
+                    format!("{:#x} scalar IR opcode {}: {error}", cpu.rip, ir.opcode)
+                } else if op >= avx_ir::FIRST {
+                    format!("{:#x} avx IR opcode {}: {error}", cpu.rip, ir.opcode)
+                } else if op >= fp::FIRST {
+                    error
+                } else {
+                    format!("{:#x} vector IR opcode {}: {error}", cpu.rip, ir.opcode)
+                });
             }
         }
         cpu.retired += count as u64;

@@ -2,21 +2,21 @@
 //! checked store/GPR/XMM destination. FLAGS, MXCSR and x87 remain untouched.
 use super::*;
 
-const XMM: u8 = 32;
-const MOVE: u8 = VECTOR_FIRST;
-const SCALAR_MOVE: u8 = MOVE + 1;
-const TRANSFER: u8 = MOVE + 2;
-const VAND: u8 = MOVE + 3;
+pub(super) const XMM: u8 = 32;
+pub(super) const MOVE: u8 = VECTOR_FIRST;
+pub(super) const SCALAR_MOVE: u8 = MOVE + 1;
+pub(super) const TRANSFER: u8 = MOVE + 2;
+pub(super) const VAND: u8 = MOVE + 3;
 const VANDN: u8 = MOVE + 4;
-const VOR: u8 = MOVE + 5;
-const VXOR: u8 = MOVE + 6;
+pub(super) const VOR: u8 = MOVE + 5;
+pub(super) const VXOR: u8 = MOVE + 6;
 const PADD: u8 = MOVE + 7;
 const PSUB: u8 = MOVE + 8;
 const EQUAL: u8 = MOVE + 9;
 const GREATER: u8 = MOVE + 10;
 const SHUFFLE: u8 = MOVE + 11;
-const ALIGNED: u8 = 1;
-const PRESERVE_HIGH: u8 = 2;
+pub(super) const ALIGNED: u8 = 1;
+pub(super) const PRESERVE_HIGH: u8 = 2;
 
 pub(super) fn supports(m: M) -> bool {
     matches!(
