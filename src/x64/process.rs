@@ -133,6 +133,19 @@ impl Modules {
         runtime: &mut Runtime64,
         search: (u64, Option<&str>),
     ) -> Result<u64, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("load {}: {e}", path.display()))?;
+        self.load_with_bytes(path, bytes, main, fs, mem, runtime, search)
+    }
+    fn load_with_bytes(
+        &mut self,
+        path: &Path,
+        bytes: Vec<u8>,
+        main: bool,
+        fs: &crate::fs::GuestFs,
+        mem: &mut Memory,
+        runtime: &mut Runtime64,
+        search: (u64, Option<&str>),
+    ) -> Result<u64, String> {
         if self.exports.len() >= 64 {
             return Err("AMD64 module capacity exceeded".into());
         }
@@ -144,7 +157,6 @@ impl Modules {
         if self.exports.contains_key(&name) {
             return Err(format!("duplicate AMD64 module request: {name}"));
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("load {}: {e}", path.display()))?;
         let pe = Pe64::parse(&bytes)?;
         if !main && !pe.is_dll {
             return Err(format!("AMD64 dependency is not a DLL: {name}"));
@@ -263,6 +275,7 @@ pub struct Process64 {
     host_return_pc: u64,
     host_call_owner: Option<u64>,
     host_call_depth: usize,
+    host_call_frames: Vec<SavedHostCallFrame>,
     host_callbacks: Vec<bool>,
     next_host_callback: u64,
     free_host_callbacks: Vec<u64>,
@@ -539,7 +552,15 @@ impl Process64 {
         let fs = crate::fs::GuestFs::new(path.parent().ok_or("missing game directory")?)
             .map_err(|e| e.to_string())?;
         let mut loaded = Modules::default();
-        let main_base = loaded.load(&path, true, &fs, &mut memory, &mut runtime, (0, None))?;
+        let main_base = loaded.load_with_bytes(
+            &path,
+            bytes,
+            true,
+            &fs,
+            &mut memory,
+            &mut runtime,
+            (0, None),
+        )?;
         runtime.set_main_base(&mut memory, main_base)?;
         let mut calls = VecDeque::new();
         let mut modules = Vec::new();
@@ -635,6 +656,7 @@ impl Process64 {
             host_return_pc: RETURN,
             host_call_owner: None,
             host_call_depth: 0,
+            host_call_frames: Vec::with_capacity(32),
             host_callbacks: Vec::new(),
             next_host_callback: HOST_CALLBACK_BASE,
             free_host_callbacks: Vec::new(),
@@ -1139,10 +1161,25 @@ impl Process64 {
         Ok(())
     }
     pub fn run(&mut self, budget: u64) -> Result<Outcome, String> {
+        let mut host_fp: Option<crate::simd::host::HostFpScope> = None;
+        let res = self.run_inner(budget, &mut host_fp);
+        if let Some(scope) = host_fp.take() {
+            scope.exit(&mut self.cpu.mxcsr);
+        }
+        res
+    }
+    fn run_inner(
+        &mut self,
+        budget: u64,
+        host_fp: &mut Option<crate::simd::host::HostFpScope>,
+    ) -> Result<Outcome, String> {
         // The caller may have suspended the active context between slices.
         // Within this cooperative loop only a native gateway can change its
         // suspension state; ordinary guest instructions cannot do so.
         if self.cpu.work < budget && !self.scheduling && self.runtime.active_suspended() {
+            if let Some(scope) = host_fp.take() {
+                scope.exit(&mut self.cpu.mxcsr);
+            }
             self.schedule(false, budget)?;
         }
         while self.cpu.work < budget {
@@ -1150,6 +1187,9 @@ impl Process64 {
                 return Ok(Outcome::Exited(code));
             }
             if self.scheduling {
+                if let Some(scope) = host_fp.take() {
+                    scope.exit(&mut self.cpu.mxcsr);
+                }
                 self.schedule(false, budget)?;
                 if self.scheduling {
                     return Ok(Outcome::Budget);
@@ -1173,6 +1213,9 @@ impl Process64 {
                 ));
             }
             if self.cpu.rip == CALLBACK_RETURN {
+                if let Some(scope) = host_fp.take() {
+                    scope.exit(&mut self.cpu.mxcsr);
+                }
                 if self
                     .callbacks
                     .last()
@@ -1262,6 +1305,9 @@ impl Process64 {
                 }
                 // An outer nested host call completed while a deeper nested host call is
                 // active on the native host stack; park this thread until it unwinds.
+                if let Some(scope) = host_fp.take() {
+                    scope.exit(&mut self.cpu.mxcsr);
+                }
                 self.schedule(false, budget)?;
                 continue;
             }
@@ -1273,6 +1319,9 @@ impl Process64 {
                 {
                     // Outer depth-1 host call completed on thread 1 while a nested host call
                     // is still active on another thread; park thread 1 until it unwinds.
+                    if let Some(scope) = host_fp.take() {
+                        scope.exit(&mut self.cpu.mxcsr);
+                    }
                     self.schedule(false, budget)?;
                     continue;
                 }
@@ -1305,9 +1354,68 @@ impl Process64 {
                 }
                 return Ok(Outcome::Returned(self.cpu.regs[0]));
             }
-            let gateway = self.runtime.gateways.binding(&self.cpu.rip);
-            let native_call = gateway.is_some();
-            if let Some(binding) = gateway {
+            let is_hot = self.runtime.is_hot_gateway(self.cpu.rip);
+            let gateway = if is_hot {
+                None
+            } else {
+                self.runtime.gateways.binding(&self.cpu.rip)
+            };
+            let native_call = is_hot || gateway.is_some();
+            if is_hot {
+                let api_rip = self.cpu.rip;
+                let t_api = self.phase_timers.as_ref().map(|_| Instant::now());
+                let control = self
+                    .runtime
+                    .dispatch_hot_rip(&mut self.cpu, &mut self.memory)
+                    .map_err(|error| {
+                        if let Some(b) = self.runtime.gateways.binding(&api_rip) {
+                            self.runtime.inventory_failure(&b.dll, &b.original_function);
+                            format!("{}: {error}", b.export)
+                        } else {
+                            error
+                        }
+                    })?;
+                if let (Some(timers), Some(t0)) = (self.phase_timers.as_mut(), t_api) {
+                    let name = self
+                        .runtime
+                        .gateways
+                        .binding_ref(api_rip)
+                        .map_or("", |b| &*b.export);
+                    timers.record_api(api_rip, name, t0.elapsed().as_nanos() as u64);
+                }
+                self.cpu.work += 1;
+                match control {
+                    Control::Returned => {
+                        self.accept_threads()?;
+                        if self.host_call_depth >= 2 {
+                            if let Some(owner) = self.host_call_owner {
+                                if owner != self.runtime.active_thread()
+                                    && self
+                                        .contexts
+                                        .get(&owner)
+                                        .is_some_and(|ctx| !self.context_blocked_by_host_or_loader(owner, ctx))
+                                    && self.runtime.thread_runnable(owner, &self.memory)?
+                                {
+                                    if let Some(scope) = host_fp.take() {
+                                        scope.exit(&mut self.cpu.mxcsr);
+                                    }
+                                    self.schedule(false, budget)?;
+                                }
+                            }
+                        }
+                    }
+                    Control::Yielded | Control::Blocked => {
+                        if let Some(scope) = host_fp.take() {
+                            scope.exit(&mut self.cpu.mxcsr);
+                        }
+                        self.schedule(false, budget)?;
+                    }
+                    _ => unreachable!("hot gateway returned non-scalar control"),
+                }
+            } else if let Some(binding) = gateway {
+                if let Some(scope) = host_fp.take() {
+                    scope.exit(&mut self.cpu.mxcsr);
+                }
                 if !binding.valid {
                     return Err("invalid AMD64 gateway".into());
                 }
@@ -1502,9 +1610,9 @@ impl Process64 {
                 if !self.contexts.is_empty() && !pin_owner {
                     until = until.min(self.quantum_start.saturating_add(10000));
                 }
-                let host_fp = self
-                    .host_fp
-                    .then(|| crate::simd::host::HostFpScope::enter(self.cpu.mxcsr));
+                if self.host_fp && host_fp.is_none() {
+                    *host_fp = Some(crate::simd::host::HostFpScope::enter(self.cpu.mxcsr));
+                }
                 let loop_result: Result<(), String> = (|| {
                     if let Some(trace) = self.loader.mono_trace.as_mut() {
                         loop {
@@ -1694,9 +1802,6 @@ impl Process64 {
                     }
                     Ok(())
                 })();
-                if let Some(scope) = host_fp {
-                    scope.exit(&mut self.cpu.mxcsr);
-                }
                 loop_result?;
             }
             let pin_owner = self.host_call_depth >= 2
@@ -1707,6 +1812,9 @@ impl Process64 {
                         && self.cpu.work - self.quantum_start >= 10000
                         && !self.contexts.is_empty()))
             {
+                if let Some(scope) = host_fp.take() {
+                    scope.exit(&mut self.cpu.mxcsr);
+                }
                 let t_sched = self.phase_timers.as_ref().map(|_| Instant::now());
                 self.schedule(false, budget)?;
                 if let (Some(timers), Some(t0)) = (self.phase_timers.as_mut(), t_sched) {

@@ -353,6 +353,132 @@ fn host_callbacks_and_reentrant_call_ex() {
 }
 
 #[test]
+fn depth0_returning_zero_and_native_crt_memory_intrinsics() {
+    use wire::x64::cpu::Cpu64;
+    use wire::x64::memory::{Memory, READ, WRITE};
+    use wire::x64::runtime::{Control, Runtime64};
+
+    // 1. Verify depth-0 call_ex returning 0 succeeds even though DllMain had require_true=true.
+    let mut code = vec![0x90u8; 0x40];
+    // 0x00: DllMain -> mov eax, 1; ret
+    code[0x00..0x06].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    // 0x10: ret_zero -> xor eax, eax; ret
+    code[0x10..0x13].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+    let dll_bytes = build_minimal_pe64_dll(&code, &[("ret_zero", 0x10)]);
+    let tmp_dir = std::env::temp_dir().join(format!("wire_dllhost_zero_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dll_path = tmp_dir.join("test_zero.dll");
+    std::fs::write(&dll_path, &dll_bytes).unwrap();
+    unsafe {
+        let c_path = CString::new(dll_path.to_str().unwrap()).unwrap();
+        let mut err = [0 as c_char; 256];
+        let host = wire_dllhost_load(c_path.as_ptr(), 100_000, err.as_mut_ptr(), err.len());
+        assert!(!host.is_null());
+        let sym = CString::new("ret_zero").unwrap();
+        let target = wire_dllhost_find_export(host, sym.as_ptr());
+        assert_ne!(target, 0);
+        for _ in 0..4 {
+            let mut out_ret = 0xdeadbeefu64;
+            let rc = wire_dllhost_call_ex(
+                host,
+                target,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                100_000,
+                &mut out_ret,
+                std::ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc, 0, "depth-0 zero return failed: {:?}", CStr::from_ptr(err.as_ptr()));
+            assert_eq!(out_ret, 0);
+        }
+        wire_dllhost_destroy(host);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. Verify host-native CRT & Rtl memory intrinsics (memcpy, memmove overlapping, memset,
+    //    memcmp, strlen, wcslen, RtlMoveMemory, RtlCopyMemory, RtlZeroMemory, RtlFillMemory).
+    const STACK: u64 = 0x7ff000000000;
+    const BUF: u64 = 0x20000000;
+    const RET_PC: u64 = 0x140000100;
+    let mut mem = Memory::default();
+    mem.map(STACK, 65536, READ | WRITE).unwrap();
+    mem.map(BUF, 65536, READ | WRITE).unwrap();
+    let mut rt = Runtime64::new(&mut mem, 0x140000000, STACK, 65536, "\"C:\\test.exe\"").unwrap();
+    let mut cpu = Cpu64::new(0, STACK + 0x1008);
+
+    let call_gw = |rt: &mut Runtime64,
+                   cpu: &mut Cpu64,
+                   mem: &mut Memory,
+                   dll: &str,
+                   name: &str,
+                   args: &[u64]|
+     -> u64 {
+        let gw = rt.register(dll, name);
+        cpu.rip = gw;
+        cpu.regs[4] = STACK + 0x1008;
+        mem.write_int(cpu.regs[4], 8, RET_PC).unwrap();
+        for (i, &a) in args.iter().enumerate() {
+            cpu.regs[[1, 2, 8, 9][i]] = a;
+        }
+        assert!(matches!(rt.dispatch_gateway(cpu, mem).unwrap(), Control::Returned));
+        assert_eq!(cpu.rip, RET_PC);
+        cpu.regs[0]
+    };
+
+    // memset + memcpy + memcmp
+    assert_eq!(call_gw(&mut rt, &mut cpu, &mut mem, "msvcrt.dll", "memset", &[BUF, 0xAB, 32]), BUF);
+    assert_eq!(
+        call_gw(&mut rt, &mut cpu, &mut mem, "msvcrt.dll", "memcpy", &[BUF + 64, BUF, 32]),
+        BUF + 64
+    );
+    assert_eq!(call_gw(&mut rt, &mut cpu, &mut mem, "msvcrt.dll", "memcmp", &[BUF, BUF + 64, 32]), 0);
+    mem.write(BUF + 64 + 10, &[0xAC]).unwrap();
+    assert_eq!(
+        call_gw(&mut rt, &mut cpu, &mut mem, "msvcrt.dll", "memcmp", &[BUF, BUF + 64, 32]) as u32
+            as i32,
+        -1
+    );
+
+    // overlapping memmove (forward & backward) across >4KB boundary
+    let pattern: Vec<u8> = (0..5000usize).map(|i| (i & 0xff) as u8).collect();
+    mem.write(BUF + 1000, &pattern).unwrap();
+    assert_eq!(
+        call_gw(&mut rt, &mut cpu, &mut mem, "msvcrt.dll", "memmove", &[BUF + 1100, BUF + 1000, 5000]),
+        BUF + 1100
+    );
+    let mut got = vec![0u8; 5000];
+    mem.read(BUF + 1100, &mut got).unwrap();
+    assert_eq!(got, pattern);
+
+    // RtlFillMemory / RtlZeroMemory / RtlCopyMemory / RtlMoveMemory
+    call_gw(&mut rt, &mut cpu, &mut mem, "ntdll.dll", "RtlFillMemory", &[BUF + 256, 16, 0x5A]);
+    let mut filled = [0u8; 16];
+    mem.read(BUF + 256, &mut filled).unwrap();
+    assert_eq!(filled, [0x5A; 16]);
+    call_gw(&mut rt, &mut cpu, &mut mem, "ntdll.dll", "RtlZeroMemory", &[BUF + 256, 16]);
+    mem.read(BUF + 256, &mut filled).unwrap();
+    assert_eq!(filled, [0u8; 16]);
+
+    // strlen & wcslen (including near page boundary without touching unmapped next page)
+    let page_end = BUF + 65536;
+    mem.write(page_end - 6, b"hello\0").unwrap();
+    assert_eq!(call_gw(&mut rt, &mut cpu, &mut mem, "msvcrt.dll", "strlen", &[page_end - 6]), 5);
+    let wide: Vec<u8> = "hi!\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    mem.write(page_end - wide.len() as u64, &wide).unwrap();
+    assert_eq!(
+        call_gw(&mut rt, &mut cpu, &mut mem, "msvcrt.dll", "wcslen", &[page_end - wide.len() as u64]),
+        3
+    );
+}
+
+#[test]
 fn external_gameassembly_il2cpp_smoke() {
     let Ok(dll_path) = std::env::var("PROSCENIA_WIRE_SMOKE_DLL") else {
         eprintln!("skipping external IL2CPP smoke test: set PROSCENIA_WIRE_SMOKE_DLL and PROSCENIA_WIRE_SMOKE_DATA_DIR to run");

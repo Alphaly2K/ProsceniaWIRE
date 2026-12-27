@@ -115,6 +115,7 @@ pub struct Runtime64 {
     process_options: process_options::ProcessOptions,
     snapshots: snapshot::Snapshots,
     pub api_calls: u64,
+    trace_enabled: bool,
     /// Most recent calls, bounded independently of the full api_calls counter.
     pub trace: Trace,
     events: events::Events,
@@ -282,6 +283,7 @@ impl Runtime64 {
             process_options: process_options::ProcessOptions::default(),
             snapshots: snapshot::Snapshots::default(),
             api_calls: 0,
+            trace_enabled: true,
             trace: Trace::default(),
             events: events::Events::default(),
             pipes: pipes::Pipes::default(),
@@ -438,6 +440,10 @@ impl Runtime64 {
             }
         }
         Ok(())
+    }
+    /// Enable or disable the diagnostic Win32 call trace ring (enabled by default).
+    pub fn set_trace_enabled(&mut self, enabled: bool) {
+        self.trace_enabled = enabled;
     }
     /// Opt-in aggregate diagnostics. Disabled on normal and performance runs.
     pub fn enable_api_inventory(&mut self) {
@@ -733,6 +739,7 @@ impl Runtime64 {
                 };
                 self.guest_heap.call(mem, id, args, &mut pages)
             }
+            ApiId::CrtMemory(id) => self.crt_memory_call(mem, id, args),
             ApiId::LocalMemory(id) => {
                 let last_error = self.teb() + 0x68;
                 let mut pages = allocation::Pages {
@@ -1905,19 +1912,241 @@ impl Runtime64 {
         self.record(dll, name, args, ret);
         Ok(Control::Returned)
     }
+    fn crt_memory_call(
+        &self,
+        mem: &mut Memory,
+        id: crate::win32::catalog::CrtMemoryApi,
+        args: &[u64],
+    ) -> Result<u64, String> {
+        use crate::win32::catalog::CrtMemoryApi as M;
+        match id {
+            M::Memcpy | M::Memmove | M::RtlCopyMemory | M::RtlMoveMemory => {
+                let dst = args[0];
+                let src = args[1];
+                let len = args[2];
+                let ret = if matches!(id, M::Memcpy | M::Memmove) {
+                    dst
+                } else {
+                    0
+                };
+                if len == 0 {
+                    return Ok(ret);
+                }
+                let n = usize::try_from(len)
+                    .map_err(|_| "Win64 memory copy size overflow".to_string())?;
+                if dst == src {
+                    mem.check(src, n, READ)?;
+                    mem.check(dst, n, WRITE)?;
+                    return Ok(ret);
+                }
+                if n <= 4096 {
+                    let mut buf = [0u8; 4096];
+                    mem.read(src, &mut buf[..n])?;
+                    mem.write(dst, &buf[..n])?;
+                    return Ok(ret);
+                }
+                mem.check(src, n, READ)?;
+                mem.check(dst, n, WRITE)?;
+                let mut buf = vec![0u8; n.min(65536)];
+                if dst > src && dst < src.saturating_add(len) {
+                    let mut rem = n;
+                    while rem > 0 {
+                        let chunk = rem.min(buf.len());
+                        rem -= chunk;
+                        let off = rem as u64;
+                        mem.read(src + off, &mut buf[..chunk])?;
+                        mem.write(dst + off, &buf[..chunk])?;
+                    }
+                } else {
+                    let mut off = 0usize;
+                    while off < n {
+                        let chunk = (n - off).min(buf.len());
+                        mem.read(src + off as u64, &mut buf[..chunk])?;
+                        mem.write(dst + off as u64, &buf[..chunk])?;
+                        off += chunk;
+                    }
+                }
+                Ok(ret)
+            }
+            M::Memset | M::RtlZeroMemory | M::RtlFillMemory => {
+                let (dst, fill, len, ret) = match id {
+                    M::Memset => (args[0], args[1] as u8, args[2], args[0]),
+                    M::RtlZeroMemory => (args[0], 0u8, args[1], 0),
+                    M::RtlFillMemory => (args[0], args[2] as u8, args[1], 0),
+                    _ => unreachable!(),
+                };
+                if len == 0 {
+                    return Ok(ret);
+                }
+                let n = usize::try_from(len)
+                    .map_err(|_| "Win64 memory fill size overflow".to_string())?;
+                mem.check(dst, n, WRITE)?;
+                let buf = [fill; 4096];
+                let mut off = 0usize;
+                while off < n {
+                    let chunk = (n - off).min(buf.len());
+                    mem.write(dst + off as u64, &buf[..chunk])?;
+                    off += chunk;
+                }
+                Ok(ret)
+            }
+            M::Memcmp => {
+                let a = args[0];
+                let b = args[1];
+                let len = args[2];
+                if len == 0 {
+                    return Ok(0);
+                }
+                let n = usize::try_from(len)
+                    .map_err(|_| "Win64 memcmp size overflow".to_string())?;
+                if a == b {
+                    mem.check(a, n, READ)?;
+                    return Ok(0);
+                }
+                let mut ba = [0u8; 4096];
+                let mut bb = [0u8; 4096];
+                let mut off = 0usize;
+                while off < n {
+                    let chunk = (n - off).min(ba.len());
+                    mem.read(a + off as u64, &mut ba[..chunk])?;
+                    mem.read(b + off as u64, &mut bb[..chunk])?;
+                    if ba[..chunk] != bb[..chunk] {
+                        for i in 0..chunk {
+                            if ba[i] != bb[i] {
+                                return Ok(((ba[i] as i32) - (bb[i] as i32)) as u32 as u64);
+                            }
+                        }
+                    }
+                    off += chunk;
+                }
+                Ok(0)
+            }
+            M::Strlen => {
+                let mut cur = args[0];
+                let mut len = 0u64;
+                let mut buf = [0u8; 256];
+                loop {
+                    let page_rem = (PAGE - (cur & (PAGE - 1))) as usize;
+                    let chunk = page_rem.min(buf.len());
+                    mem.read(cur, &mut buf[..chunk])?;
+                    if let Some(pos) = buf[..chunk].iter().position(|&b| b == 0) {
+                        return Ok(len + pos as u64);
+                    }
+                    cur = cur
+                        .checked_add(chunk as u64)
+                        .ok_or("Win64 strlen address overflow")?;
+                    len += chunk as u64;
+                }
+            }
+            M::Wcslen => {
+                let mut cur = args[0];
+                let mut count = 0u64;
+                let mut buf = [0u8; 256];
+                loop {
+                    let page_rem = (PAGE - (cur & (PAGE - 1))) as usize;
+                    let chunk = if page_rem >= 2 {
+                        (page_rem & !1).min(buf.len())
+                    } else {
+                        2
+                    };
+                    mem.read(cur, &mut buf[..chunk])?;
+                    for (i, pair) in buf[..chunk].chunks_exact(2).enumerate() {
+                        if pair[0] == 0 && pair[1] == 0 {
+                            return Ok(count + i as u64);
+                        }
+                    }
+                    cur = cur
+                        .checked_add(chunk as u64)
+                        .ok_or("Win64 wcslen address overflow")?;
+                    count += (chunk / 2) as u64;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_hot_gateway(&self, rip: u64) -> bool {
+        self.gateways.binding_ref(rip).is_some_and(|b| {
+            b.valid
+                && b.supported
+                && b.hot != gateways::HotImport::General
+                && b.arity.is_some_and(|a| a <= 4)
+                && !self.delay_hooks.contains_key(&rip)
+        })
+    }
+
+    pub(crate) fn dispatch_hot_rip(
+        &mut self,
+        cpu: &mut Cpu64,
+        mem: &mut Memory,
+    ) -> Result<Control, String> {
+        let (hot, arity, dwords, trace_export, inv_info) = {
+            let binding = self
+                .gateways
+                .binding_ref(cpu.rip)
+                .ok_or("unregistered AMD64 gateway")?;
+            let trace_export = self.trace_enabled.then(|| binding.trace_export.clone());
+            let inv_info = self
+                .api_inventory
+                .is_some()
+                .then(|| (binding.dll.clone(), binding.name.clone()));
+            (
+                binding.hot,
+                binding.arity.unwrap(),
+                binding.dwords,
+                trace_export,
+                inv_info,
+            )
+        };
+        self.dispatch_hot_parts(
+            hot,
+            arity,
+            dwords,
+            trace_export,
+            inv_info.as_ref().map(|(d, n)| (&**d, &**n)),
+            cpu,
+            mem,
+        )
+    }
+
     fn dispatch_hot(
         &mut self,
         binding: &gateways::BoundImport,
         cpu: &mut Cpu64,
         mem: &mut Memory,
     ) -> Result<Control, String> {
+        let trace_export = self.trace_enabled.then(|| binding.trace_export.clone());
+        let inv_info = self
+            .api_inventory
+            .is_some()
+            .then_some((&*binding.dll, &*binding.name));
+        self.dispatch_hot_parts(
+            binding.hot,
+            binding.arity.unwrap(),
+            binding.dwords,
+            trace_export,
+            inv_info,
+            cpu,
+            mem,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_hot_parts(
+        &mut self,
+        hot: gateways::HotImport,
+        arity: usize,
+        dwords: &'static [usize],
+        trace_export: Option<std::sync::Arc<str>>,
+        inv_info: Option<(&str, &str)>,
+        cpu: &mut Cpu64,
+        mem: &mut Memory,
+    ) -> Result<Control, String> {
         use gateways::HotImport as H;
-        let arity = binding.arity.unwrap();
         let mut values = [0; 4];
         for n in 0..arity {
             values[n] = cpu.regs[[1, 2, 8, 9][n]];
         }
-        for &n in binding.dwords {
+        for &n in dwords {
             values[n] = values[n] as u32 as u64;
         }
         let args = &values[..arity];
@@ -1925,7 +2154,7 @@ impl Runtime64 {
         // address. No whole CPU copy or argument Vec is needed on this route.
         let target = mem.read_int(cpu.regs[4], 8)?;
         let rsp = cpu.regs[4].checked_add(8).ok_or("AMD64 return overflow")?;
-        let ret = match binding.hot {
+        let ret = match hot {
             H::ThreadId => self.threads.active,
             H::ProcessId => PID,
             H::ThreadHandle => u64::MAX - 1,
@@ -1950,33 +2179,41 @@ impl Runtime64 {
                 if self.locals.tls(index).is_none() {
                     self.set_error(mem, 87)?;
                     0
-                } else if binding.hot == H::TlsGet {
+                } else if hot == H::TlsGet {
                     let value = mem.read_int(self.teb() + 0x1480 + index as u64 * 8, 8)?;
                     self.set_error(mem, 0)?;
                     value
                 } else {
-                    let value = if binding.hot == H::TlsFree {
-                        0
-                    } else {
-                        args[1]
-                    };
+                    let value = if hot == H::TlsFree { 0 } else { args[1] };
                     mem.write_int(self.teb() + 0x1480 + index as u64 * 8, 8, value)?;
                     self.locals.commit_tls(
                         index,
-                        if binding.hot == H::TlsFree {
-                            None
-                        } else {
-                            Some(value)
-                        },
+                        if hot == H::TlsFree { None } else { Some(value) },
                     );
                     1
                 }
             }
-            H::HeapAlloc | H::HeapFree => {
-                let id = if binding.hot == H::HeapAlloc {
-                    crate::win32::catalog::HeapApi::Alloc
+            H::FlsGet | H::FlsSet => {
+                let index = args[0] as u32 as usize;
+                if self.locals.fls(index).is_none() {
+                    self.set_error(mem, 87)?;
+                    0
+                } else if hot == H::FlsGet {
+                    let value = mem.read_int(self.teb() + PAGE + index as u64 * 8, 8)?;
+                    self.set_error(mem, 0)?;
+                    value
                 } else {
-                    crate::win32::catalog::HeapApi::Free
+                    mem.write_int(self.teb() + PAGE + index as u64 * 8, 8, args[1])?;
+                    1
+                }
+            }
+            H::ProcessHeap => PROCESS_HEAP,
+            H::HeapAlloc | H::HeapFree | H::HeapSize | H::HeapReAlloc => {
+                let id = match hot {
+                    H::HeapAlloc => crate::win32::catalog::HeapApi::Alloc,
+                    H::HeapFree => crate::win32::catalog::HeapApi::Free,
+                    H::HeapSize => crate::win32::catalog::HeapApi::Size,
+                    _ => crate::win32::catalog::HeapApi::ReAlloc,
                 };
                 let last_error = self.teb() + 0x68;
                 let mut pages = allocation::Pages {
@@ -1987,10 +2224,61 @@ impl Runtime64 {
                 };
                 self.guest_heap.call(mem, id, args, &mut pages)?
             }
+            H::CrtMemory(id) => self.crt_memory_call(mem, id, args)?,
+            H::SrwInit
+            | H::SrwAcquireExcl
+            | H::SrwAcquireShared
+            | H::SrwReleaseExcl
+            | H::SrwReleaseShared
+            | H::SrwTryExcl
+            | H::SrwTryShared => {
+                use crate::win32::catalog::InlineSyncApi as Is;
+                use crate::win32::x64::inline_sync::{call, Outcome};
+                let id = match hot {
+                    H::SrwInit => Is::InitializeSrw,
+                    H::SrwAcquireExcl => Is::AcquireExclusive,
+                    H::SrwAcquireShared => Is::AcquireShared,
+                    H::SrwReleaseExcl => Is::ReleaseExclusive,
+                    H::SrwReleaseShared => Is::ReleaseShared,
+                    H::SrwTryExcl => Is::TryExclusive,
+                    _ => Is::TryShared,
+                };
+                let last_error = self.teb() + 0x68;
+                match call(
+                    mem,
+                    id,
+                    args,
+                    &mut self.srw,
+                    self.threads.active,
+                    last_error,
+                )? {
+                    Outcome::Value(value) => value,
+                    Outcome::TryFailed => {
+                        cpu.regs[0] = 0;
+                        cpu.regs[4] = rsp;
+                        cpu.rip = target;
+                        self.api_calls += 1;
+                        if let Some((dll, name)) = inv_info {
+                            self.inventory_record("completed", dll, name);
+                        }
+                        if let Some(te) = trace_export {
+                            self.trace.call_bound(te, args, 0);
+                        }
+                        return Ok(Control::Returned);
+                    }
+                    Outcome::BlockSrw { pointer, shared } => {
+                        self.block(threads::Block::Srw(pointer, shared))?;
+                        return Ok(Control::Blocked);
+                    }
+                    Outcome::BlockOnce(_)
+                    | Outcome::SleepCondition
+                    | Outcome::WakeCondition { .. } => unreachable!(),
+                }
+            }
             H::CriticalEnter | H::CriticalTryEnter | H::CriticalLeave => {
                 use crate::win32::catalog::CriticalSectionApi as Cs;
                 use crate::win32::x64::critical_sections::{call, Outcome};
-                let id = match binding.hot {
+                let id = match hot {
                     H::CriticalEnter => Cs::Enter,
                     H::CriticalTryEnter => Cs::TryEnter,
                     _ => Cs::Leave,
@@ -2002,8 +2290,12 @@ impl Runtime64 {
                         cpu.regs[4] = rsp;
                         cpu.rip = target;
                         self.api_calls += 1;
-                        self.inventory_record("completed", &binding.dll, &binding.name);
-                        self.trace.call_bound(binding.trace_export.clone(), args, 0);
+                        if let Some((dll, name)) = inv_info {
+                            self.inventory_record("completed", dll, name);
+                        }
+                        if let Some(te) = trace_export {
+                            self.trace.call_bound(te, args, 0);
+                        }
                         return Ok(Control::Returned);
                     }
                     Outcome::Block(pointer) => {
@@ -2019,14 +2311,19 @@ impl Runtime64 {
         cpu.rip = target;
         self.unblock();
         self.api_calls += 1;
-        self.inventory_record("completed", &binding.dll, &binding.name);
-        self.trace
-            .call_bound(binding.trace_export.clone(), args, ret);
+        if let Some((dll, name)) = inv_info {
+            self.inventory_record("completed", dll, name);
+        }
+        if let Some(te) = trace_export {
+            self.trace.call_bound(te, args, ret);
+        }
         Ok(Control::Returned)
     }
     fn record(&mut self, dll: &str, name: &str, args: &[u64], ret: u64) {
         self.inventory_record("completed", dll, name);
-        self.trace.call(dll, name, args, ret);
+        if self.trace_enabled {
+            self.trace.call(dll, name, args, ret);
+        }
     }
     pub(super) fn trace_note(&mut self, message: String) {
         self.trace.note(message);

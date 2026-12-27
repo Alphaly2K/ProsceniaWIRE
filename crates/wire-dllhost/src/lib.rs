@@ -33,6 +33,7 @@ pub type WireDllHostCallbackFn = unsafe extern "C" fn(
 pub struct WireDllHost {
     proc: Process64,
     callbacks: Vec<Option<(WireDllHostCallbackFn, *mut c_void)>>,
+    created_at: std::time::Instant,
 }
 
 #[inline(always)]
@@ -91,10 +92,12 @@ pub unsafe extern "C" fn wire_dllhost_load(
     };
     proc.enable_avx_cpuid(true);
     proc.enable_host_fp(true);
+    proc.runtime.set_trace_enabled(false);
     match proc.run(init_budget) {
         Ok(Outcome::Returned(_)) => Box::into_raw(Box::new(WireDllHost {
             proc,
             callbacks: Vec::with_capacity(2048),
+            created_at: std::time::Instant::now(),
         })),
         Ok(Outcome::Exited(code)) => {
             write_err(err, err_cap, &format!("DLL init exited with code {code}"));
@@ -122,7 +125,11 @@ pub unsafe extern "C" fn wire_dllhost_load(
 #[no_mangle]
 pub unsafe extern "C" fn wire_dllhost_destroy(host: *mut WireDllHost) {
     if !host.is_null() {
-        drop(Box::from_raw(host));
+        let h = Box::from_raw(host);
+        if let Some(report) = h.proc.phase_timers_report(h.created_at.elapsed()) {
+            eprintln!("{report}");
+        }
+        drop(h);
     }
 }
 
@@ -274,16 +281,13 @@ pub unsafe extern "C" fn wire_dllhost_call_ex(
     if !fp_args.is_null() {
         fp.copy_from_slice(slice::from_raw_parts(fp_args, 4));
     }
-    let saved = match (*host)
+    if let Err(e) = (*host)
         .proc
-        .begin_host_call(target, arg_slice, &fp, fp_mask)
+        .push_host_call(target, arg_slice, &fp, fp_mask)
     {
-        Ok(s) => s,
-        Err(e) => {
-            write_err(err, err_cap, &e);
-            return -4;
-        }
-    };
+        write_err(err, err_cap, &e);
+        return -4;
+    }
     let mut remaining = budget;
     let run_result: Result<(), (i32, String)> = loop {
         let step_outcome = {
@@ -349,7 +353,7 @@ pub unsafe extern "C" fn wire_dllhost_call_ex(
             Err(e) => break Err((-4, e)),
         }
     };
-    let (ret_rax, ret_xmm0) = (*host).proc.end_host_call(saved);
+    let (ret_rax, ret_xmm0) = (*host).proc.pop_host_call();
     match run_result {
         Ok(()) => {
             if !out_ret.is_null() {

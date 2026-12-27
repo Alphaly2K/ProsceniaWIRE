@@ -14,8 +14,16 @@ const MAX_HOST_CALL_DEPTH: usize = 200;
 /// Supports arbitrary nested re-entrancy when guest-to-host callbacks invoke `call_ex`.
 pub struct SavedHostCallFrame {
     owner_thread: u64,
-    cpu: Cpu64,
-    current: Call,
+    /// Full CPU snapshot for nested calls (`host_call_depth > 0`) or non-idle outer state;
+    /// `None` on the fast depth-0 path when the outer guest is parked at `RETURN`.
+    cpu: Option<Cpu64>,
+    saved_rip: u64,
+    saved_cpu_rsp: u64,
+    saved_rflags: u64,
+    saved_gs_base: u64,
+    saved_require_true: bool,
+    saved_notify: bool,
+    current: Option<Call>,
     calls: VecDeque<Call>,
     callbacks: Vec<CallbackFrame>,
     rsp: u64,
@@ -211,34 +219,64 @@ impl Process64 {
 
         let owner_thread = self.runtime.active_thread();
         let cleared_loader_owner = self.loader_owner == Some(owner_thread);
-        let new_call = Call {
-            name: String::new(),
-            target,
-            base: self.runtime.main_base(),
-            notify: false,
-            require_true: false,
-            reason: 0,
-            parameter: 0,
-        };
-        let saved = SavedHostCallFrame {
-            owner_thread,
-            cpu: self.cpu.clone(),
-            current: std::mem::replace(&mut self.current, new_call),
-            calls: std::mem::take(&mut self.calls),
-            callbacks: std::mem::take(&mut self.callbacks),
-            rsp: self.rsp,
-            exit_code: self.exit_code,
-            loader_owner: self.loader_owner,
-            cleared_loader_owner,
-            host_return_pc: self.host_return_pc,
-            host_call_owner: self.host_call_owner,
+        let fast_depth0 =
+            self.host_call_depth == 0 && self.cpu.rip == RETURN && self.callbacks.is_empty();
+        let saved = if fast_depth0 {
+            let saved_require_true = self.current.require_true;
+            let saved_notify = self.current.notify;
+            self.current.require_true = false;
+            self.current.notify = false;
+            SavedHostCallFrame {
+                owner_thread,
+                cpu: None,
+                saved_rip: self.cpu.rip,
+                saved_cpu_rsp: self.cpu.regs[4],
+                saved_rflags: self.cpu.rflags,
+                saved_gs_base: self.cpu.gs_base,
+                saved_require_true,
+                saved_notify,
+                current: None,
+                calls: VecDeque::new(),
+                callbacks: Vec::new(),
+                rsp: self.rsp,
+                exit_code: self.exit_code,
+                loader_owner: self.loader_owner,
+                cleared_loader_owner,
+                host_return_pc: self.host_return_pc,
+                host_call_owner: self.host_call_owner,
+            }
+        } else {
+            let new_call = Call {
+                name: String::new(),
+                target,
+                base: self.runtime.main_base(),
+                notify: false,
+                require_true: false,
+                reason: 0,
+                parameter: 0,
+            };
+            SavedHostCallFrame {
+                owner_thread,
+                cpu: Some(self.cpu.clone()),
+                saved_rip: self.cpu.rip,
+                saved_cpu_rsp: self.cpu.regs[4],
+                saved_rflags: self.cpu.rflags,
+                saved_gs_base: self.cpu.gs_base,
+                saved_require_true: false,
+                saved_notify: false,
+                current: Some(std::mem::replace(&mut self.current, new_call)),
+                calls: std::mem::take(&mut self.calls),
+                callbacks: std::mem::take(&mut self.callbacks),
+                rsp: self.rsp,
+                exit_code: self.exit_code,
+                loader_owner: self.loader_owner,
+                cleared_loader_owner,
+                host_return_pc: self.host_return_pc,
+                host_call_owner: self.host_call_owner,
+            }
         };
 
-        let retired = self.cpu.retired;
         let work = self.cpu.work;
-        let mxcsr = self.cpu.mxcsr;
-        let fpu = self.cpu.fpu;
-        let avx_cpuid = self.cpu.avx_cpuid;
 
         self.host_call_depth = new_depth;
         self.host_return_pc = return_pc;
@@ -248,12 +286,15 @@ impl Process64 {
             self.loader_owner = None;
         }
         self.quantum_start = work;
-        self.cpu = Cpu64::new(target, call_rsp);
-        self.cpu.retired = retired;
-        self.cpu.work = work;
-        self.cpu.mxcsr = mxcsr;
-        self.cpu.fpu = fpu;
-        self.cpu.avx_cpuid = avx_cpuid;
+
+        // Reset CPU registers in-place without cloning or zeroing FPU / mxcsr / avx_cpuid /
+        // retired / work.
+        self.cpu.regs = [0; 16];
+        self.cpu.regs[4] = call_rsp;
+        self.cpu.xmm = [[0; 16]; 16];
+        self.cpu.ymm_hi = [[0; 16]; 16];
+        self.cpu.rip = target;
+        self.cpu.rflags = 0x202;
         self.cpu.gs_base = self.runtime.teb();
         self.memory.write_int(call_rsp, 8, return_pc)?;
         for i in 0..4 {
@@ -265,7 +306,6 @@ impl Process64 {
                 _ => 9, // R9
             };
             if (fp_mask & (1u8 << i)) != 0 {
-                self.cpu.xmm[i] = [0u8; 16];
                 self.cpu.xmm[i][..8].copy_from_slice(&fp_args[i].to_le_bytes());
                 self.cpu.regs[reg] = fp_args[i];
             } else {
@@ -277,6 +317,29 @@ impl Process64 {
                 .write_int(call_rsp + 0x28 + (k as u64) * 8, 8, v)?;
         }
         Ok(saved)
+    }
+
+    /// Pushes a host call onto the pre-allocated internal frame stack (avoids returning/passing
+    /// ~1 KiB `SavedHostCallFrame` by value across the FFI boundary).
+    pub fn push_host_call(
+        &mut self,
+        target: u64,
+        args: &[u64],
+        fp_args: &[u64; 4],
+        fp_mask: u8,
+    ) -> Result<(), String> {
+        let saved = self.begin_host_call(target, args, fp_args, fp_mask)?;
+        self.host_call_frames.push(saved);
+        Ok(())
+    }
+
+    /// Pops and restores the frame pushed by `push_host_call`, returning `(rax, xmm0_lo)`.
+    pub fn pop_host_call(&mut self) -> (u64, u64) {
+        let saved = self
+            .host_call_frames
+            .pop()
+            .expect("pop_host_call without matching push_host_call");
+        self.end_host_call(saved)
     }
 
     /// Restores the outer guest state saved by `begin_host_call` and returns `(rax, xmm0_lo)`
@@ -315,12 +378,28 @@ impl Process64 {
         // Clear any leftover blocking state on the restored owner thread if an inner call aborted.
         self.runtime.unblock();
 
-        self.cpu = saved.cpu;
-        self.cpu.retired = retired;
-        self.cpu.work = work;
-        self.current = saved.current;
-        self.calls = saved.calls;
-        self.callbacks = saved.callbacks;
+        if let Some(saved_cpu) = saved.cpu {
+            self.cpu = saved_cpu;
+            self.cpu.retired = retired;
+            self.cpu.work = work;
+        } else {
+            self.cpu.rip = saved.saved_rip;
+            self.cpu.regs[4] = saved.saved_cpu_rsp;
+            self.cpu.rflags = saved.saved_rflags;
+            self.cpu.gs_base = saved.saved_gs_base;
+        }
+        if let Some(cur) = saved.current {
+            self.current = cur;
+        } else {
+            self.current.require_true = saved.saved_require_true;
+            self.current.notify = saved.saved_notify;
+        }
+        if !saved.calls.is_empty() || !self.calls.is_empty() {
+            self.calls = saved.calls;
+        }
+        if !saved.callbacks.is_empty() || !self.callbacks.is_empty() {
+            self.callbacks = saved.callbacks;
+        }
         self.rsp = saved.rsp;
         self.exit_code = saved.exit_code;
         if saved.cleared_loader_owner {

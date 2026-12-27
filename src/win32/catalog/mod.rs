@@ -9,6 +9,7 @@ mod clocks;
 mod com;
 mod context;
 mod critical_sections;
+mod crt_memory;
 mod cursor;
 mod delays;
 mod desktop;
@@ -72,6 +73,7 @@ pub use clocks::{ClockApi, CLOCK_CONTRACTS};
 pub use com::{ComApi, COM_CONTRACTS};
 pub use context::{ContextApi, CONTEXT_CONTRACTS};
 pub use critical_sections::{CriticalSectionApi, CRITICAL_SECTION_CONTRACTS};
+pub use crt_memory::{CrtMemoryApi, CRT_MEMORY_CONTRACTS};
 pub use cursor::{CursorApi, CURSOR_CONTRACTS};
 pub use delays::{DelayApi, DELAY_CONTRACTS};
 pub use desktop::{DesktopApi, DESKTOP_CONTRACTS};
@@ -186,6 +188,7 @@ pub enum ApiId {
     Timer(TimerApi),
     VirtualMemory(VirtualMemoryApi),
     Heap(HeapApi),
+    CrtMemory(CrtMemoryApi),
     LocalMemory(LocalMemoryApi),
     SystemProfile(SystemProfileApi),
     Calendar(CalendarApi),
@@ -396,6 +399,7 @@ pub fn contracts() -> impl Iterator<Item = &'static Contract> {
         &TIMER_CONTRACTS,
         &VIRTUAL_MEMORY_CONTRACTS,
         &HEAP_CONTRACTS,
+        &CRT_MEMORY_CONTRACTS,
         &LOCAL_MEMORY_CONTRACTS,
         &SYSTEM_PROFILE_CONTRACTS,
         &CALENDAR_CONTRACTS,

@@ -17,13 +17,26 @@ pub(crate) enum HotImport {
     TlsGet,
     TlsSet,
     TlsFree,
+    FlsGet,
+    FlsSet,
     ErrorGet,
     ErrorSet,
+    ProcessHeap,
     HeapAlloc,
     HeapFree,
+    HeapSize,
+    HeapReAlloc,
     CriticalEnter,
     CriticalTryEnter,
     CriticalLeave,
+    SrwInit,
+    SrwAcquireExcl,
+    SrwAcquireShared,
+    SrwReleaseExcl,
+    SrwReleaseShared,
+    SrwTryExcl,
+    SrwTryShared,
+    CrtMemory(crate::win32::catalog::CrtMemoryApi),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlImport {
@@ -99,11 +112,31 @@ impl BoundImport {
                 LocalApi::TlsGet => HotImport::TlsGet,
                 LocalApi::TlsSet => HotImport::TlsSet,
                 LocalApi::TlsFree => HotImport::TlsFree,
+                LocalApi::FlsGet => HotImport::FlsGet,
+                LocalApi::FlsSet => HotImport::FlsSet,
                 _ => HotImport::General,
             },
             Some(ApiId::Heap(id)) => match id {
+                crate::win32::catalog::HeapApi::Process => HotImport::ProcessHeap,
                 crate::win32::catalog::HeapApi::Alloc => HotImport::HeapAlloc,
                 crate::win32::catalog::HeapApi::Free => HotImport::HeapFree,
+                crate::win32::catalog::HeapApi::Size => HotImport::HeapSize,
+                crate::win32::catalog::HeapApi::ReAlloc => HotImport::HeapReAlloc,
+                _ => HotImport::General,
+            },
+            Some(ApiId::CrtMemory(id)) => HotImport::CrtMemory(id),
+            Some(ApiId::InlineSync(id)) => match id {
+                crate::win32::catalog::InlineSyncApi::InitializeSrw => HotImport::SrwInit,
+                crate::win32::catalog::InlineSyncApi::AcquireExclusive => {
+                    HotImport::SrwAcquireExcl
+                }
+                crate::win32::catalog::InlineSyncApi::AcquireShared => HotImport::SrwAcquireShared,
+                crate::win32::catalog::InlineSyncApi::ReleaseExclusive => {
+                    HotImport::SrwReleaseExcl
+                }
+                crate::win32::catalog::InlineSyncApi::ReleaseShared => HotImport::SrwReleaseShared,
+                crate::win32::catalog::InlineSyncApi::TryExclusive => HotImport::SrwTryExcl,
+                crate::win32::catalog::InlineSyncApi::TryShared => HotImport::SrwTryShared,
                 _ => HotImport::General,
             },
             Some(ApiId::CriticalSection(id)) => match id {
@@ -172,20 +205,48 @@ impl BoundImport {
     }
 }
 
+const GATEWAY_DENSE_BASE: u64 = 0x7ffe00000000;
+const GATEWAY_DENSE_STRIDE: u64 = 16;
+const GATEWAY_DENSE_MAX_SLOTS: usize = 65536;
+
+#[inline(always)]
+fn dense_slot(address: u64) -> Option<usize> {
+    if address < GATEWAY_DENSE_BASE {
+        return None;
+    }
+    let off = address - GATEWAY_DENSE_BASE;
+    if (off & (GATEWAY_DENSE_STRIDE - 1)) != 0 {
+        return None;
+    }
+    let idx = (off / GATEWAY_DENSE_STRIDE) as usize;
+    (idx < GATEWAY_DENSE_MAX_SLOTS).then_some(idx)
+}
+
 pub struct Gateways {
     entries: BTreeMap<u64, String>,
     bindings: BTreeMap<u64, Arc<BoundImport>>,
+    dense: Vec<Option<Arc<BoundImport>>>,
     first: u64,
     last: u64,
 }
 
 impl From<BTreeMap<u64, String>> for Gateways {
     fn from(entries: BTreeMap<u64, String>) -> Self {
+        let mut bindings = BTreeMap::new();
+        let mut dense = Vec::new();
+        for (&pc, name) in &entries {
+            let arc = Arc::new(BoundImport::new(name));
+            if let Some(idx) = dense_slot(pc) {
+                if idx >= dense.len() {
+                    dense.resize(idx + 1, None);
+                }
+                dense[idx] = Some(arc.clone());
+            }
+            bindings.insert(pc, arc);
+        }
         Self {
-            bindings: entries
-                .iter()
-                .map(|(&pc, name)| (pc, Arc::new(BoundImport::new(name))))
-                .collect(),
+            bindings,
+            dense,
             first: entries.first_key_value().map_or(u64::MAX, |(&at, _)| at),
             last: entries.last_key_value().map_or(0, |(&at, _)| at),
             entries,
@@ -200,7 +261,7 @@ impl Gateways {
         if let Some((&address, _)) = self.iter().find(|(_, value)| **value == export) {
             return address;
         }
-        let address = 0x7ffe00000000 + self.len() as u64 * 16;
+        let address = GATEWAY_DENSE_BASE + self.len() as u64 * GATEWAY_DENSE_STRIDE;
         self.insert(address, export);
         address
     }
@@ -220,9 +281,24 @@ impl Gateways {
             .next()
             .is_some()
     }
-    pub(crate) fn binding(&self, address: &u64) -> Option<Arc<BoundImport>> {
-        if *address < self.first || *address > self.last {
+    #[inline(always)]
+    pub(crate) fn binding_ref(&self, address: u64) -> Option<&BoundImport> {
+        if address < self.first || address > self.last {
             return None;
+        }
+        if let Some(idx) = dense_slot(address) {
+            return self.dense.get(idx).and_then(|e| e.as_deref());
+        }
+        self.bindings.get(&address).map(|b| &**b)
+    }
+    #[inline]
+    pub(crate) fn binding(&self, address: &u64) -> Option<Arc<BoundImport>> {
+        let addr = *address;
+        if addr < self.first || addr > self.last {
+            return None;
+        }
+        if let Some(idx) = dense_slot(addr) {
+            return self.dense.get(idx).and_then(|e| e.as_ref()).cloned();
         }
         self.bindings.get(address).cloned()
     }
@@ -233,15 +309,22 @@ impl Gateways {
         self.entries.get(address)
     }
 
+    #[inline(always)]
     pub fn contains_key(&self, address: &u64) -> bool {
-        self.get(address).is_some()
+        self.binding_ref(*address).is_some()
     }
 
     pub fn insert(&mut self, address: u64, name: String) -> Option<String> {
         self.first = self.first.min(address);
         self.last = self.last.max(address);
-        self.bindings
-            .insert(address, Arc::new(BoundImport::new(&name)));
+        let arc = Arc::new(BoundImport::new(&name));
+        if let Some(idx) = dense_slot(address) {
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, None);
+            }
+            self.dense[idx] = Some(arc.clone());
+        }
+        self.bindings.insert(address, arc);
         self.entries.insert(address, name)
     }
 

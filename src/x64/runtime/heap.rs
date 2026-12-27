@@ -88,7 +88,10 @@ impl Heap {
             self.slab_counts[bi] += 1;
             p
         };
-        let p = *self.slabs[&base].free.last().unwrap();
+        let p = {
+            let slab = self.slabs.get_mut(&base).unwrap();
+            *slab.free.last().unwrap()
+        };
         // Validate a reused block before publishing allocator metadata.
         if zero && size != 0 {
             mem.write(p, &ZERO_BUF[..size])?;
@@ -176,10 +179,13 @@ impl Heap {
         let size = a[3];
         if size <= block.capacity as u64 {
             if a[1] & 8 != 0 && size > block.size as u64 {
-                mem.write(
-                    a[2] + block.size as u64,
-                    &vec![0; size as usize - block.size],
-                )?;
+                let mut off = block.size as u64;
+                let end = size;
+                while off < end {
+                    let chunk = ((end - off) as usize).min(ZERO_BUF.len());
+                    mem.write(a[2] + off, &ZERO_BUF[..chunk])?;
+                    off += chunk as u64;
+                }
             }
             self.blocks.get_mut(&a[2]).unwrap().size = size as usize;
             return Ok(a[2]);
