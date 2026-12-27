@@ -100,6 +100,10 @@ struct TranslationCache {
     segments: Box<[RefCell<SegmentState>]>,
     links: Box<[Cell<(u64, usize, u64)>]>,
     reuse: OnceCell<RefCell<Box<[ReuseBucket]>>>,
+    // Monotonically incremented on decode invalidation OR whenever any
+    // `SegmentState::Checked(_)` is dropped. Direct `*const CheckedSegment`
+    // links and the inline RAS are valid iff `link_epoch == segment_epoch`.
+    segment_epoch: Cell<u64>,
     // Four-way set order, MRU in the low two bits; empty for direct layouts.
     order: Box<[Cell<u8>]>,
 }
@@ -123,6 +127,18 @@ enum SegmentState {
     NoChecked,
 }
 impl TranslationCache {
+    #[inline(always)]
+    fn bump_segment_epoch(&self) {
+        let next = self.segment_epoch.get().wrapping_add(1);
+        self.segment_epoch.set(if next == 0 { 1 } else { next });
+    }
+    #[inline(always)]
+    fn drop_segment_state(&self, state: SegmentState) {
+        if matches!(state, SegmentState::Checked(_)) {
+            self.bump_segment_epoch();
+        }
+        drop(state);
+    }
     fn reuse_hash(mut pc: u64) -> usize {
         pc = (pc ^ (pc >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         pc = (pc ^ (pc >> 27)).wrapping_mul(0x94d049bb133111eb);
@@ -169,7 +185,8 @@ impl TranslationCache {
             if !live {
                 // Drop stale segments instead of letting dead entries evict live victims.
                 self.slots[slot].checked_ptr.set(std::ptr::null());
-                self.segments[slot].replace(SegmentState::Unbuilt);
+                let old = self.segments[slot].replace(SegmentState::Unbuilt);
+                self.drop_segment_state(old);
                 return;
             }
         }
@@ -192,17 +209,28 @@ impl TranslationCache {
                     .into_boxed_slice(),
             )
         });
-        let bucket = &mut reuse.borrow_mut()[index];
-        if bucket[0].as_ref().is_some_and(|s| s.pc == saved.pc) {
-            bucket[0] = Some(saved);
-        } else if bucket[1].as_ref().is_some_and(|s| s.pc == saved.pc) {
-            bucket[1] = bucket[0].take();
-            bucket[0] = Some(saved);
-        } else if bucket[0].is_none() {
-            bucket[0] = Some(saved);
-        } else {
-            bucket[1] = bucket[0].take();
-            bucket[0] = Some(saved);
+        let evicted = {
+            let mut reuse = reuse.borrow_mut();
+            let bucket = &mut reuse[index];
+            if bucket[0].as_ref().is_some_and(|s| s.pc == saved.pc) {
+                bucket[0].replace(saved)
+            } else if bucket[1].as_ref().is_some_and(|s| s.pc == saved.pc) {
+                let ev = bucket[1].take();
+                bucket[1] = bucket[0].take();
+                bucket[0] = Some(saved);
+                ev
+            } else if bucket[0].is_none() {
+                bucket[0] = Some(saved);
+                None
+            } else {
+                let old0 = bucket[0].take();
+                let ev = std::mem::replace(&mut bucket[1], old0);
+                bucket[0] = Some(saved);
+                ev
+            }
+        };
+        if let Some(ev) = evicted {
+            self.drop_segment_state(ev.segment);
         }
     }
     fn hash(address: u64) -> usize {
@@ -273,20 +301,25 @@ pub struct ExecutionStats {
     pub invalidations: u64,
 }
 const TLB_SIZE: usize = 1024;
-const TLB_MASK: usize = TLB_SIZE - 1;
+pub(crate) const TLB_MASK: usize = TLB_SIZE - 1;
 const EXEC_TLB_SIZE: usize = 256;
 const EXEC_TLB_MASK: usize = EXEC_TLB_SIZE - 1;
 
 #[derive(Clone, Copy)]
-struct TlbEntry {
-    base: u64,
-    ptr: *mut u8,
+pub(crate) struct TlbEntry {
+    pub(crate) base: u64,
+    pub(crate) ptr: *mut u8,
 }
 impl TlbEntry {
     const EMPTY: Self = Self {
         base: u64::MAX,
         ptr: std::ptr::null_mut(),
     };
+}
+pub(crate) enum NoncodeStoreResult {
+    Ok,
+    Bail,
+    Fault(String),
 }
 // Raw heap-allocated 4KB page backing buffer so software TLB pointers never
 // alias a `Box<[u8; 4096]>` under Stacked/Tree Borrows.
@@ -534,6 +567,9 @@ impl Memory {
     }
     fn invalidate_decode(&mut self) -> u64 {
         self.clear_exec_tlb();
+        if let Some(cache) = self.decoded.get() {
+            cache.bump_segment_epoch();
+        }
         if let Some(stats) = &self.execution_stats {
             let mut value = stats.get();
             value.invalidations += 1;
@@ -718,6 +754,7 @@ impl Memory {
                         .get(&(base + PAGE))
                         .is_some_and(|p| p.generation == generations.1)
             {
+                cache.drop_segment_state(segment);
                 return None;
             }
         }
@@ -738,7 +775,8 @@ impl Memory {
             _ => std::ptr::null(),
         };
         entry.checked_ptr.set(cptr);
-        *cache.segments[slot].borrow_mut() = segment;
+        let old = cache.segments[slot].replace(segment);
+        cache.drop_segment_state(old);
         cache.links[slot].set(link);
         self.diagnostic_request(5, address, true);
         Some((slot, entry))
@@ -995,11 +1033,14 @@ impl Memory {
             if matches!(*state, SegmentState::Unbuilt | SegmentState::Single) {
                 let base = pc & !(PAGE - 1);
                 let page = &self.pages[&base];
-                *state =
-                    super::cpu::ir::CheckedSegment::lower(&page.data[(pc - base) as usize..], pc)
-                        .map_or(SegmentState::NoChecked, |s| {
-                            SegmentState::Checked(Box::new(s))
-                        });
+                *state = super::cpu::ir::CheckedSegment::lower(
+                    &page.data[(pc - base) as usize..],
+                    pc,
+                    self.has_diagnostics(),
+                )
+                .map_or(SegmentState::NoChecked, |s| {
+                    SegmentState::Checked(Box::new(s))
+                });
                 if matches!(*state, SegmentState::NoChecked) {
                     let entry = &cache.slots[slot];
                     entry.ir.set(
@@ -1075,6 +1116,7 @@ impl Memory {
             *state = super::cpu::ir::CheckedSegment::lower(
                 &page.data[(pc - base) as usize..],
                 pc,
+                self.has_diagnostics(),
             )
             .map_or(SegmentState::NoChecked, |s| {
                 let b = Box::new(s);
@@ -1094,6 +1136,66 @@ impl Memory {
                 );
             }
         }
+    }
+    #[inline(always)]
+    pub(crate) fn segment_epoch(&self) -> u64 {
+        self.decoded.get().map_or(0, |c| c.segment_epoch.get())
+    }
+    #[inline(never)]
+    pub(crate) fn resolve_checked_target(
+        &self,
+        next: u64,
+    ) -> Result<Option<*const super::cpu::ir::CheckedSegment>, String> {
+        let Some((slot, entry)) = self.translation_lookup(next) else {
+            return Ok(None);
+        };
+        let Some(ir) = entry.ir.get() else {
+            return Ok(None);
+        };
+        let cur_page = next & !(PAGE - 1);
+        if self.checked_execute_page.get() != Some(cur_page)
+            || (ir.len as u64) > PAGE - (next - cur_page)
+        {
+            self.check_cached_execute(next, ir.len as usize)?;
+        }
+        let cptr = entry.checked_ptr.get();
+        if !cptr.is_null() {
+            return Ok(Some(cptr));
+        }
+        if BUILD_CHECKED_SEGMENTS
+            && ir.checked_segment()
+            && option_env!("WIRE_X64_NO_CHECKED_SEGMENTS").is_none()
+        {
+            self.build_checked_segment_slot(slot, next);
+            let built = self.decoded.get().unwrap().slots[slot].checked_ptr.get();
+            if !built.is_null() {
+                return Ok(Some(built));
+            }
+        }
+        Ok(None)
+    }
+    /// Direct CheckedSegment -> CheckedSegment chained inner loop with 2-way
+    /// inline block links, a 16-entry inline return-address cache (RAS), and
+    /// cross-segment LazyFlags pinned in hardware registers.
+    #[inline(always)]
+    fn run_checked_chain(
+        &mut self,
+        cpu: &mut super::cpu::Cpu64,
+        until: u64,
+        sentinel_floor: u64,
+        first_seg: *const super::cpu::ir::CheckedSegment,
+    ) -> Result<(), String> {
+        let before = cpu.work;
+        let res = super::cpu::ir::CheckedSegment::execute_chain(
+            first_seg,
+            cpu,
+            self,
+            until,
+            sentinel_floor,
+            option_env!("WIRE_X64_NO_LINKS").is_none(),
+        );
+        self.record_executions(true, cpu.work - before);
+        res
     }
     /// Single-lookup, direct-chained No-JIT interpreter loop used by `Process64::run`
     /// when neither AOT nor MonoTrace is active. Returns `Ok(true)` when budget or
@@ -1142,10 +1244,26 @@ impl Memory {
             }
             let left = until - cpu.work;
             let mut ran_segment = false;
-            if left >= 2 && option_env!("WIRE_X64_NO_SEGMENTS").is_none() {
-                if !cptr.is_null() {
-                    let seg = unsafe { &*cptr };
-                    if pc + seg.bytes <= sentinel_floor || allowed_range(pc, pc + seg.bytes) {
+            if option_env!("WIRE_X64_NO_SEGMENTS").is_none() {
+                let mut seg_ptr = cptr;
+                if seg_ptr.is_null()
+                    && BUILD_CHECKED_SEGMENTS
+                    && ir.checked_segment()
+                    && option_env!("WIRE_X64_NO_CHECKED_SEGMENTS").is_none()
+                {
+                    self.build_checked_segment_slot(slot, pc);
+                    seg_ptr = self.decoded.get().unwrap().slots[slot].checked_ptr.get();
+                }
+                if !seg_ptr.is_null() {
+                    let seg = unsafe { &*seg_ptr };
+                    if pc + seg.bytes <= sentinel_floor {
+                        let before = cpu.work;
+                        self.run_checked_chain(cpu, until, sentinel_floor, seg_ptr)?;
+                        if cpu.work != before {
+                            last_exec_page = u64::MAX;
+                            continue;
+                        }
+                    } else if allowed_range(pc, pc + seg.bytes) {
                         let before = cpu.work;
                         seg.execute(cpu, self, left)?;
                         let work = cpu.work - before;
@@ -1154,7 +1272,7 @@ impl Memory {
                             ran_segment = true;
                         }
                     }
-                } else if ir.register_only() {
+                } else if left >= 2 && ir.register_only() {
                     let needs_build = matches!(
                         *self.decoded.get().unwrap().segments[slot].borrow(),
                         SegmentState::Unbuilt
@@ -1171,24 +1289,6 @@ impl Memory {
                             seg.execute(cpu);
                             self.record_executions(true, seg.work());
                             ran_segment = true;
-                        }
-                    }
-                } else if BUILD_CHECKED_SEGMENTS
-                    && ir.checked_segment()
-                    && option_env!("WIRE_X64_NO_CHECKED_SEGMENTS").is_none()
-                {
-                    self.build_checked_segment_slot(slot, pc);
-                    let built_ptr = self.decoded.get().unwrap().slots[slot].checked_ptr.get();
-                    if !built_ptr.is_null() {
-                        let seg = unsafe { &*built_ptr };
-                        if pc + seg.bytes <= sentinel_floor || allowed_range(pc, pc + seg.bytes) {
-                            let before = cpu.work;
-                            seg.execute(cpu, self, left)?;
-                            let work = cpu.work - before;
-                            if work != 0 {
-                                self.record_executions(true, work);
-                                ran_segment = true;
-                            }
                         }
                     }
                 }
@@ -1291,6 +1391,7 @@ impl Memory {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             reuse: OnceCell::new(),
+            segment_epoch: Cell::new(1),
             order: if BUILD_FOUR_WAY {
                 (0..4096)
                     .map(|_| Cell::new(0b11100100))
@@ -1309,7 +1410,8 @@ impl Memory {
         entry.validation_epoch.set(self.decode_epoch);
         cache.generations[slot].set((generation, second_generation, identity));
         entry.checked_ptr.set(std::ptr::null());
-        *cache.segments[slot].borrow_mut() = SegmentState::Unbuilt;
+        let old = cache.segments[slot].replace(SegmentState::Unbuilt);
+        cache.drop_segment_state(old);
         cache.links[slot].set((u64::MAX, usize::MAX, 0));
         cache.instructions[slot].set(instruction);
         let ir = super::cpu::ir::ScalarIr::lower(&instruction);
@@ -1780,6 +1882,112 @@ impl Memory {
         }
         self.write(addr, bytes).ok()?;
         Some(std::ptr::null_mut())
+    }
+    #[inline(always)]
+    pub(crate) fn read_tlb_ptr(&self) -> *const Cell<TlbEntry> {
+        self.read_tlb.as_ptr()
+    }
+    #[inline(always)]
+    pub(crate) fn write_tlb_ptr(&self) -> *const Cell<TlbEntry> {
+        self.write_tlb.as_ptr()
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn read_int_checked_slow(&self, addr: u64, size: usize) -> Result<u64, String> {
+        self.read_int(addr, size)
+    }
+    /// Single-lookup noncode store slow path for CheckedSegment.
+    /// Returns `Bail` (without mutating memory or guard bits) for cross-page,
+    /// unmapped, noncanonical, or code/formerly-code pages; returns `Fault` for
+    /// mapped noncode pages whose write/guard check fails; otherwise writes and
+    /// populates `write_tlb`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn write_int_noncode_slow(
+        &mut self,
+        addr: u64,
+        size: usize,
+        value: u64,
+    ) -> NoncodeStoreResult {
+        let base = addr & !(PAGE - 1);
+        let start = (addr - base) as usize;
+        if size > 4096 - start || Self::range(addr, size).is_err() {
+            return NoncodeStoreResult::Bail;
+        }
+        self.diagnostic_data(3, addr, size);
+        let Some(page) = self.pages.get_mut(&base) else {
+            return NoncodeStoreResult::Bail;
+        };
+        if page.generation != 0 {
+            return NoncodeStoreResult::Bail;
+        }
+        if let Err(e) = Self::check_page(page, base, addr, WRITE) {
+            return NoncodeStoreResult::Fault(e);
+        }
+        let ptr = page.data.as_mut_ptr();
+        match size {
+            1 => page.data[start] = value as u8,
+            2 => page.data[start..start + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+            4 => page.data[start..start + 4].copy_from_slice(&(value as u32).to_le_bytes()),
+            8 => page.data[start..start + 8].copy_from_slice(&value.to_le_bytes()),
+            _ => unreachable!(),
+        }
+        if !BUILD_DIAGNOSTICS_V2 {
+            self.write_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
+        }
+        NoncodeStoreResult::Ok
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn modify_int_noncode_slow(
+        &mut self,
+        addr: u64,
+        size: usize,
+        update: impl FnOnce(u64) -> u64,
+    ) -> NoncodeStoreResult {
+        let base = addr & !(PAGE - 1);
+        let start = (addr - base) as usize;
+        if option_env!("WIRE_X64_NO_RMW").is_some()
+            || size > 4096 - start
+            || Self::range(addr, size).is_err()
+        {
+            return NoncodeStoreResult::Bail;
+        }
+        self.diagnostic_data(4, addr, size);
+        let Some(page) = self.pages.get_mut(&base) else {
+            return NoncodeStoreResult::Bail;
+        };
+        if page.generation != 0 {
+            return NoncodeStoreResult::Bail;
+        }
+        if let Err(e) = Self::check_page(page, base, addr, READ) {
+            return NoncodeStoreResult::Fault(e);
+        }
+        let old = match size {
+            1 => page.data[start] as u64,
+            2 => u16::from_le_bytes(page.data[start..start + 2].try_into().unwrap()) as u64,
+            4 => u32::from_le_bytes(page.data[start..start + 4].try_into().unwrap()) as u64,
+            8 => u64::from_le_bytes(page.data[start..start + 8].try_into().unwrap()),
+            _ => unreachable!(),
+        };
+        let value = update(old);
+        if let Err(e) = Self::check_page(page, base, addr, WRITE) {
+            return NoncodeStoreResult::Fault(e);
+        }
+        let ptr = page.data.as_mut_ptr();
+        match size {
+            1 => page.data[start] = value as u8,
+            2 => page.data[start..start + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+            4 => page.data[start..start + 4].copy_from_slice(&(value as u32).to_le_bytes()),
+            8 => page.data[start..start + 8].copy_from_slice(&value.to_le_bytes()),
+            _ => unreachable!(),
+        }
+        if !BUILD_DIAGNOSTICS_V2 {
+            let idx = Self::tlb_index(base);
+            self.read_tlb[idx].set(TlbEntry { base, ptr });
+            self.write_tlb[idx].set(TlbEntry { base, ptr });
+        }
+        NoncodeStoreResult::Ok
     }
     #[inline(always)]
     pub fn read_int(&self, addr: u64, size: usize) -> Result<u64, String> {
