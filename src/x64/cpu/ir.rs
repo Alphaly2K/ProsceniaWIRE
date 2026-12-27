@@ -143,6 +143,26 @@ fn condition(m: M) -> Option<u8> {
 }
 
 impl ScalarIr {
+    pub(crate) const NONE: Self = Self {
+        immediate: 0,
+        displacement: 0,
+        opcode: u8::MAX,
+        len: 0,
+        dst: 0,
+        src: 0,
+        base: 0,
+        index: 0,
+        addressing: 0,
+        aux: 0,
+    };
+    #[inline(always)]
+    pub(crate) fn into_option(self) -> Option<Self> {
+        (self.opcode != u8::MAX).then_some(self)
+    }
+    #[inline(always)]
+    pub(crate) fn from_option(value: Option<Self>) -> Self {
+        value.unwrap_or(Self::NONE)
+    }
     #[inline(always)]
     pub(crate) fn is_scalar(&self) -> bool {
         self.opcode & 128 == 0

@@ -87,9 +87,20 @@ impl Default for TranslationCacheLayout {
 struct TranslationSlot {
     validation_epoch: Cell<u64>,
     pc: Cell<u64>,
-    ir: Cell<Option<super::cpu::ir::ScalarIr>>,
+    ir: Cell<super::cpu::ir::ScalarIr>,
     checked_ptr: Cell<*const super::cpu::ir::CheckedSegment>,
 }
+impl TranslationSlot {
+    #[inline(always)]
+    fn get_ir(&self) -> Option<super::cpu::ir::ScalarIr> {
+        self.ir.get().into_option()
+    }
+    #[inline(always)]
+    fn set_ir(&self, ir: Option<super::cpu::ir::ScalarIr>) {
+        self.ir.set(super::cpu::ir::ScalarIr::from_option(ir));
+    }
+}
+const LINK_NONE: (u64, u32, u32) = (u64::MAX, u32::MAX, 0);
 type ReuseBucket = [Option<SavedTranslation>; REUSE_WAYS];
 struct TranslationCache {
     // Scalar hits only touch densely packed PC/epoch/IR records. The larger
@@ -97,8 +108,8 @@ struct TranslationCache {
     slots: Box<[TranslationSlot]>,
     instructions: Box<[Cell<iced_x86::Instruction>]>,
     generations: Box<[Cell<(u64, u64, u64)>]>, // Second 0 means a single-page instruction.
-    segments: Box<[RefCell<SegmentState>]>,
-    links: Box<[Cell<(u64, usize, u64)>]>,
+    segments: Box<[SegmentCell]>,
+    links: Box<[Cell<(u64, u32, u32)>]>,
     reuse: OnceCell<RefCell<Box<[ReuseBucket]>>>,
     // Monotonically incremented on decode invalidation OR whenever any
     // `SegmentState::Checked(_)` is dropped. Direct `*const CheckedSegment`
@@ -110,21 +121,133 @@ struct TranslationCache {
 struct SavedTranslation {
     pc: u64,
     validation_epoch: u64,
-    ir: Option<super::cpu::ir::ScalarIr>,
+    ir: super::cpu::ir::ScalarIr,
     instruction: iced_x86::Instruction,
     generations: (u64, u64),
     segment: SegmentState,
-    link: (u64, usize, u64),
+    link: (u64, u32, u32),
 }
-// Negative build results are encoded by the existing IR admission bits.
-// None therefore needs no separate Unbuilt/Single/NoChecked discriminant.
-// A common owner keeps each RefCell entry at its original pointer-sized payload.
-enum SegmentState {
-    Unbuilt,
-    Single,
-    Ready(Box<super::cpu::ir::RegisterSegment>),
-    Checked(Box<super::cpu::ir::CheckedSegment>),
-    NoChecked,
+// Tagged-pointer segment state: 0 = Unbuilt, 1 = Single, 2 = NoChecked,
+// (ptr | 0) = Checked(Box<CheckedSegment>), (ptr | 1) = Ready(Box<RegisterSegment>).
+// Pointer alignment >= 4 guarantees low 2 bits are zero for every heap Box.
+const SEG_UNBUILT: usize = 0;
+const SEG_SINGLE: usize = 1;
+const SEG_NO_CHECKED: usize = 2;
+const SEG_TAG_READY: usize = 1;
+const _: () = assert!(
+    std::mem::align_of::<super::cpu::ir::CheckedSegment>() >= 4
+        && std::mem::align_of::<super::cpu::ir::RegisterSegment>() >= 4
+);
+
+struct SegmentState(usize);
+impl SegmentState {
+    #[inline(always)]
+    const fn unbuilt() -> Self {
+        Self(SEG_UNBUILT)
+    }
+    #[inline(always)]
+    const fn single() -> Self {
+        Self(SEG_SINGLE)
+    }
+    #[inline(always)]
+    const fn no_checked() -> Self {
+        Self(SEG_NO_CHECKED)
+    }
+    #[inline(always)]
+    fn ready(seg: Box<super::cpu::ir::RegisterSegment>) -> Self {
+        let ptr = Box::into_raw(seg) as usize;
+        debug_assert!(ptr >= 4 && ptr & 3 == 0);
+        Self(ptr | SEG_TAG_READY)
+    }
+    #[inline(always)]
+    fn checked(seg: Box<super::cpu::ir::CheckedSegment>) -> Self {
+        let ptr = Box::into_raw(seg) as usize;
+        debug_assert!(ptr >= 4 && ptr & 3 == 0);
+        Self(ptr)
+    }
+    #[inline(always)]
+    fn is_checked_raw(raw: usize) -> bool {
+        raw >= 4 && raw & SEG_TAG_READY == 0
+    }
+    #[inline(always)]
+    fn is_ready_raw(raw: usize) -> bool {
+        raw >= 4 && raw & SEG_TAG_READY != 0
+    }
+    #[inline(always)]
+    fn checked_ptr_raw(raw: usize) -> *const super::cpu::ir::CheckedSegment {
+        if Self::is_checked_raw(raw) {
+            raw as *const super::cpu::ir::CheckedSegment
+        } else {
+            std::ptr::null()
+        }
+    }
+    #[inline(always)]
+    fn into_raw(self) -> usize {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+    #[inline(always)]
+    fn checked_ptr(&self) -> *const super::cpu::ir::CheckedSegment {
+        Self::checked_ptr_raw(self.0)
+    }
+    #[inline(always)]
+    fn is_checked(&self) -> bool {
+        Self::is_checked_raw(self.0)
+    }
+    #[inline(always)]
+    fn is_ready(&self) -> bool {
+        Self::is_ready_raw(self.0)
+    }
+}
+impl Drop for SegmentState {
+    fn drop(&mut self) {
+        let raw = self.0;
+        if raw < 4 {
+            return;
+        }
+        unsafe {
+            if raw & SEG_TAG_READY != 0 {
+                drop(Box::from_raw(
+                    (raw & !SEG_TAG_READY) as *mut super::cpu::ir::RegisterSegment,
+                ));
+            } else {
+                drop(Box::from_raw(raw as *mut super::cpu::ir::CheckedSegment));
+            }
+        }
+    }
+}
+
+struct SegmentCell(Cell<usize>);
+impl SegmentCell {
+    #[inline(always)]
+    fn unbuilt() -> Self {
+        Self(Cell::new(SEG_UNBUILT))
+    }
+    #[inline(always)]
+    fn raw(&self) -> usize {
+        self.0.get()
+    }
+    #[inline(always)]
+    fn replace(&self, next: SegmentState) -> SegmentState {
+        SegmentState(self.0.replace(next.into_raw()))
+    }
+    /// SAFETY: Caller must guarantee this cell is not mutated/replaced while
+    /// the returned reference is alive.
+    #[inline(always)]
+    unsafe fn as_ready(&self) -> Option<&super::cpu::ir::RegisterSegment> {
+        let raw = self.0.get();
+        if SegmentState::is_ready_raw(raw) {
+            Some(unsafe { &*((raw & !SEG_TAG_READY) as *const super::cpu::ir::RegisterSegment) })
+        } else {
+            None
+        }
+    }
+}
+impl Drop for SegmentCell {
+    fn drop(&mut self) {
+        drop(SegmentState(*self.0.get_mut()));
+    }
 }
 impl TranslationCache {
     #[inline(always)]
@@ -134,7 +257,7 @@ impl TranslationCache {
     }
     #[inline(always)]
     fn drop_segment_state(&self, state: SegmentState) {
-        if matches!(state, SegmentState::Checked(_)) {
+        if state.is_checked() {
             self.bump_segment_epoch();
         }
         drop(state);
@@ -146,15 +269,15 @@ impl TranslationCache {
     }
     fn advance_identity(&self, slot: usize) -> u64 {
         let old = self.generations[slot].get().2;
-        if old == u64::MAX {
+        if old >= u32::MAX as u64 {
             // Full wrap is a cold global link invalidation, never an ABA reuse.
             for link in &self.links {
-                link.set((u64::MAX, usize::MAX, 0));
+                link.set(LINK_NONE);
             }
             if let Some(reuse) = self.reuse.get() {
                 for bucket in reuse.borrow_mut().iter_mut() {
                     for entry in bucket.iter_mut().flatten() {
-                        entry.link = (u64::MAX, usize::MAX, 0);
+                        entry.link = LINK_NONE;
                     }
                 }
             }
@@ -185,7 +308,7 @@ impl TranslationCache {
             if !live {
                 // Drop stale segments instead of letting dead entries evict live victims.
                 self.slots[slot].checked_ptr.set(std::ptr::null());
-                let old = self.segments[slot].replace(SegmentState::Unbuilt);
+                let old = self.segments[slot].replace(SegmentState::unbuilt());
                 self.drop_segment_state(old);
                 return;
             }
@@ -197,7 +320,7 @@ impl TranslationCache {
             ir: entry.ir.get(),
             instruction: self.instructions[slot].get(),
             generations: (g, g2),
-            segment: self.segments[slot].replace(SegmentState::Unbuilt),
+            segment: self.segments[slot].replace(SegmentState::unbuilt()),
             link: self.links[slot].get(),
         };
         let index = Self::reuse_hash(saved.pc);
@@ -321,22 +444,50 @@ pub(crate) enum NoncodeStoreResult {
     Bail,
     Fault(String),
 }
-// Raw heap-allocated 4KB page backing buffer so software TLB pointers never
-// alias a `Box<[u8; 4096]>` under Stacked/Tree Borrows.
+// Shared immutable zero page backing unallocated zeroed `PageData` entries.
+// `read_tlb` may reference `ZERO_PAGE`; `write_tlb` MUST NEVER point here.
+static ZERO_PAGE: [u8; 4096] = [0u8; 4096];
+
+// Raw lazily heap-allocated 4KB page backing buffer so untouched/zero-written
+// guest pages consume 0 heap bytes and software TLB pointers never alias a
+// `Box<[u8; 4096]>` under Stacked/Tree Borrows.
 pub(super) struct PageData(*mut [u8; 4096]);
 impl PageData {
+    #[inline(always)]
     pub(super) fn new_zeroed() -> Self {
-        Self(Box::into_raw(Box::new([0u8; 4096])))
+        Self(std::ptr::null_mut())
     }
     #[inline(always)]
-    pub(super) fn as_mut_ptr(&self) -> *mut u8 {
-        self.0 as *mut u8
+    pub(super) fn is_allocated(&self) -> bool {
+        !self.0.is_null()
+    }
+    #[inline(always)]
+    pub(super) fn as_read_ptr(&self) -> *const u8 {
+        if self.0.is_null() {
+            ZERO_PAGE.as_ptr()
+        } else {
+            self.0 as *const u8
+        }
+    }
+    /// Allocates the 4KB backing buffer on first non-zero write.
+    /// Returns `(ptr, was_zero)` where `was_zero` is true iff allocation just occurred.
+    #[inline(always)]
+    pub(super) fn ensure_allocated(&mut self) -> (*mut u8, bool) {
+        if self.0.is_null() {
+            let ptr = Box::into_raw(Box::new([0u8; 4096]));
+            self.0 = ptr;
+            (ptr as *mut u8, true)
+        } else {
+            (self.0 as *mut u8, false)
+        }
     }
 }
 impl Drop for PageData {
     fn drop(&mut self) {
-        unsafe {
-            drop(Box::from_raw(self.0));
+        if !self.0.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
         }
     }
 }
@@ -344,13 +495,18 @@ impl std::ops::Deref for PageData {
     type Target = [u8; 4096];
     #[inline(always)]
     fn deref(&self) -> &[u8; 4096] {
-        unsafe { &*self.0 }
+        if self.0.is_null() {
+            &ZERO_PAGE
+        } else {
+            unsafe { &*self.0 }
+        }
     }
 }
 impl std::ops::DerefMut for PageData {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [u8; 4096] {
-        unsafe { &mut *self.0 }
+        let (ptr, _) = self.ensure_allocated();
+        unsafe { &mut *(ptr as *mut [u8; 4096]) }
     }
 }
 impl PartialEq for PageData {
@@ -761,8 +917,8 @@ impl Memory {
         let slot = cache.replacement(address);
         cache.save(slot, self.decode_epoch, &self.pages, address);
         let identity = cache.advance_identity(slot);
-        if cache.generations[slot].get().2 == u64::MAX {
-            link = (u64::MAX, usize::MAX, 0);
+        if cache.generations[slot].get().2 >= u32::MAX as u64 {
+            link = LINK_NONE;
         }
         let entry = &cache.slots[slot];
         entry.pc.set(address);
@@ -770,11 +926,7 @@ impl Memory {
         entry.ir.set(ir);
         cache.instructions[slot].set(instruction);
         cache.generations[slot].set((generations.0, generations.1, identity));
-        let cptr = match &segment {
-            SegmentState::Checked(s) => (&**s) as *const super::cpu::ir::CheckedSegment,
-            _ => std::ptr::null(),
-        };
-        entry.checked_ptr.set(cptr);
+        entry.checked_ptr.set(segment.checked_ptr());
         let old = cache.segments[slot].replace(segment);
         cache.drop_segment_state(old);
         cache.links[slot].set(link);
@@ -843,7 +995,7 @@ impl Memory {
     ) -> Result<Option<super::cpu::ir::ScalarIr>, String> {
         let Some(ir) = self
             .translation(address)
-            .and_then(|(_, entry)| entry.ir.get())
+            .and_then(|(_, entry)| entry.get_ir())
         else {
             return Ok(None);
         };
@@ -885,8 +1037,7 @@ impl Memory {
         loop {
             let pc = cpu.rip;
             let source_identity = cache.generations[slot].get().2;
-            let mut state = cache.segments[slot].borrow_mut();
-            if matches!(*state, SegmentState::Unbuilt) {
+            if cache.segments[slot].raw() == SEG_UNBUILT {
                 let base = pc & !(PAGE - 1);
                 let page = &self.pages[&base];
                 if BUILD_DIAGNOSTICS_V2 {
@@ -895,22 +1046,24 @@ impl Memory {
                             .segment_build(&page.data[(pc - base) as usize..], pc);
                     }
                 }
-                *state =
+                let next_state =
                     super::cpu::ir::RegisterSegment::lower(&page.data[(pc - base) as usize..], pc)
-                        .map_or(SegmentState::Single, |s| SegmentState::Ready(Box::new(s)));
-                if matches!(*state, SegmentState::Single) {
+                        .map_or_else(SegmentState::single, |s| SegmentState::ready(Box::new(s)));
+                let is_single = !next_state.is_ready();
+                let old = cache.segments[slot].replace(next_state);
+                cache.drop_segment_state(old);
+                if is_single {
                     // One-time negative caching retains the ordinary scalar hit
                     // cost for an isolated register operation in a memory loop.
                     let entry = &cache.slots[slot];
-                    entry.ir.set(
+                    entry.set_ir(
                         entry
-                            .ir
-                            .get()
+                            .get_ir()
                             .map(super::cpu::ir::ScalarIr::without_segment),
                     );
                 }
             }
-            if let SegmentState::Ready(segment) = &*state {
+            if let Some(segment) = unsafe { cache.segments[slot].as_ready() } {
                 if segment.work() <= left && allowed(pc, pc + segment.bytes) {
                     segment.execute(cpu);
                     if self.has_diagnostics() {
@@ -933,7 +1086,6 @@ impl Memory {
             } else {
                 break;
             }
-            drop(state);
             let next = cpu.rip;
             if option_env!("WIRE_X64_NO_LINKS").is_some() || left < 2 || next & !(PAGE - 1) != base
             {
@@ -941,8 +1093,8 @@ impl Memory {
             }
             let (linked_pc, linked_slot, linked_identity) = cache.links[slot].get();
             if linked_pc == next
-                && linked_slot == usize::MAX
-                && linked_identity == self.decode_epoch
+                && linked_slot == u32::MAX
+                && linked_identity == self.decode_epoch as u32
             {
                 self.diagnostic_segment(15);
                 self.diagnostic_request(6, next, false);
@@ -952,14 +1104,15 @@ impl Memory {
                 self.diagnostic_segment(14);
             }
             let target = if linked_pc == next
-                && linked_slot != usize::MAX
-                && cache.slots[linked_slot].pc.get() == next
-                && cache.generations[linked_slot].get().2 == linked_identity
+                && linked_slot != u32::MAX
+                && cache.slots[linked_slot as usize].pc.get() == next
+                && cache.generations[linked_slot as usize].get().2 == linked_identity as u64
             {
-                let entry = &cache.slots[linked_slot];
+                let ls = linked_slot as usize;
+                let entry = &cache.slots[ls];
                 (entry.validation_epoch.get() == self.decode_epoch
-                    || self.refresh_translation(next, linked_slot, entry))
-                .then_some((linked_slot, entry))
+                    || self.refresh_translation(next, ls, entry))
+                .then_some((ls, entry))
             } else {
                 if linked_pc == next {
                     self.diagnostic_segment(16);
@@ -977,14 +1130,14 @@ impl Memory {
             // entrances collide. Never attach its link to the replacement PC.
             let source_still_live = cache.slots[slot].pc.get() == pc
                 && cache.generations[slot].get().2 == source_identity;
-            if !entry.ir.get().is_some_and(|ir| ir.register_only()) {
+            if !entry.get_ir().is_some_and(|ir| ir.register_only()) {
                 if source_still_live {
-                    cache.links[slot].set((next, usize::MAX, self.decode_epoch));
+                    cache.links[slot].set((next, u32::MAX, self.decode_epoch as u32));
                 }
                 break;
             }
             if source_still_live {
-                cache.links[slot].set((next, target, cache.generations[target].get().2));
+                cache.links[slot].set((next, target as u32, cache.generations[target].get().2 as u32));
             }
             slot = target;
         }
@@ -1029,36 +1182,36 @@ impl Memory {
                 return Ok(false);
             };
             let cache = self.decoded.get().unwrap();
-            let mut state = cache.segments[slot].borrow_mut();
-            if matches!(*state, SegmentState::Unbuilt | SegmentState::Single) {
+            let raw = cache.segments[slot].raw();
+            if raw == SEG_UNBUILT || raw == SEG_SINGLE {
                 let base = pc & !(PAGE - 1);
                 let page = &self.pages[&base];
-                *state = super::cpu::ir::CheckedSegment::lower(
+                let next_state = super::cpu::ir::CheckedSegment::lower(
                     &page.data[(pc - base) as usize..],
                     pc,
                     self.has_diagnostics(),
                 )
-                .map_or(SegmentState::NoChecked, |s| {
-                    SegmentState::Checked(Box::new(s))
+                .map_or_else(SegmentState::no_checked, |s| {
+                    SegmentState::checked(Box::new(s))
                 });
-                if matches!(*state, SegmentState::NoChecked) {
+                let is_no_checked = !next_state.is_checked();
+                let old = cache.segments[slot].replace(next_state);
+                cache.drop_segment_state(old);
+                if is_no_checked {
                     let entry = &cache.slots[slot];
-                    entry.ir.set(
+                    entry.set_ir(
                         entry
-                            .ir
-                            .get()
+                            .get_ir()
                             .map(super::cpu::ir::ScalarIr::without_checked_segment),
                     );
                 }
             }
-            match &*state {
-                SegmentState::Checked(s) => {
-                    let p = (&**s) as *const super::cpu::ir::CheckedSegment;
-                    cache.slots[slot].checked_ptr.set(p);
-                    (p, s.bytes)
-                }
-                _ => return Ok(false),
+            let p = SegmentState::checked_ptr_raw(cache.segments[slot].raw());
+            if p.is_null() {
+                return Ok(false);
             }
+            cache.slots[slot].checked_ptr.set(p);
+            (p, unsafe { (*p).bytes })
         }; // Release cache/page borrows before the checked writes.
         if !allowed(pc, pc + seg_bytes) {
             return Ok(false);
@@ -1085,21 +1238,22 @@ impl Memory {
     #[inline(never)]
     fn build_register_segment_slot(&self, slot: usize, pc: u64) {
         let cache = self.decoded.get().unwrap();
-        let mut state = cache.segments[slot].borrow_mut();
-        if matches!(*state, SegmentState::Unbuilt) {
+        if cache.segments[slot].raw() == SEG_UNBUILT {
             let base = pc & !(PAGE - 1);
             let page = &self.pages[&base];
-            *state = super::cpu::ir::RegisterSegment::lower(
+            let next_state = super::cpu::ir::RegisterSegment::lower(
                 &page.data[(pc - base) as usize..],
                 pc,
             )
-            .map_or(SegmentState::Single, |s| SegmentState::Ready(Box::new(s)));
-            if matches!(*state, SegmentState::Single) {
+            .map_or_else(SegmentState::single, |s| SegmentState::ready(Box::new(s)));
+            let is_single = !next_state.is_ready();
+            let old = cache.segments[slot].replace(next_state);
+            cache.drop_segment_state(old);
+            if is_single {
                 let entry = &cache.slots[slot];
-                entry.ir.set(
+                entry.set_ir(
                     entry
-                        .ir
-                        .get()
+                        .get_ir()
                         .map(super::cpu::ir::ScalarIr::without_segment),
                 );
             }
@@ -1109,29 +1263,31 @@ impl Memory {
     #[inline(never)]
     fn build_checked_segment_slot(&self, slot: usize, pc: u64) {
         let cache = self.decoded.get().unwrap();
-        let mut state = cache.segments[slot].borrow_mut();
-        if matches!(*state, SegmentState::Unbuilt | SegmentState::Single) {
+        let raw = cache.segments[slot].raw();
+        if raw == SEG_UNBUILT || raw == SEG_SINGLE {
             let base = pc & !(PAGE - 1);
             let page = &self.pages[&base];
-            *state = super::cpu::ir::CheckedSegment::lower(
+            let next_state = super::cpu::ir::CheckedSegment::lower(
                 &page.data[(pc - base) as usize..],
                 pc,
                 self.has_diagnostics(),
             )
-            .map_or(SegmentState::NoChecked, |s| {
+            .map_or_else(SegmentState::no_checked, |s| {
                 let b = Box::new(s);
                 cache.slots[slot]
                     .checked_ptr
                     .set((&*b) as *const super::cpu::ir::CheckedSegment);
-                SegmentState::Checked(b)
+                SegmentState::checked(b)
             });
-            if matches!(*state, SegmentState::NoChecked) {
+            let is_no_checked = !next_state.is_checked();
+            let old = cache.segments[slot].replace(next_state);
+            cache.drop_segment_state(old);
+            if is_no_checked {
                 let entry = &cache.slots[slot];
                 entry.checked_ptr.set(std::ptr::null());
-                entry.ir.set(
+                entry.set_ir(
                     entry
-                        .ir
-                        .get()
+                        .get_ir()
                         .map(super::cpu::ir::ScalarIr::without_checked_segment),
                 );
             }
@@ -1149,7 +1305,7 @@ impl Memory {
         let Some((slot, entry)) = self.translation_lookup(next) else {
             return Ok(None);
         };
-        let Some(ir) = entry.ir.get() else {
+        let Some(ir) = entry.get_ir() else {
             return Ok(None);
         };
         let cur_page = next & !(PAGE - 1);
@@ -1230,7 +1386,7 @@ impl Memory {
             let (ir, cptr, source_identity) = {
                 let cache = self.decoded.get().unwrap();
                 let entry = &cache.slots[slot];
-                let Some(ir) = entry.ir.get() else {
+                let Some(ir) = entry.get_ir() else {
                     return Ok(false);
                 };
                 (ir, entry.checked_ptr.get(), cache.generations[slot].get().2)
@@ -1273,15 +1429,11 @@ impl Memory {
                         }
                     }
                 } else if left >= 2 && ir.register_only() {
-                    let needs_build = matches!(
-                        *self.decoded.get().unwrap().segments[slot].borrow(),
-                        SegmentState::Unbuilt
-                    );
-                    if needs_build {
+                    if self.decoded.get().unwrap().segments[slot].raw() == SEG_UNBUILT {
                         self.build_register_segment_slot(slot, pc);
                     }
                     let cache = self.decoded.get().unwrap();
-                    if let SegmentState::Ready(seg) = &*cache.segments[slot].borrow() {
+                    if let Some(seg) = unsafe { cache.segments[slot].as_ready() } {
                         if seg.work() <= left
                             && (pc + seg.bytes <= sentinel_floor
                                 || allowed_range(pc, pc + seg.bytes))
@@ -1312,22 +1464,23 @@ impl Memory {
                 let cache = self.decoded.get().unwrap();
                 let (linked_pc, linked_slot, linked_identity) = cache.links[slot].get();
                 if linked_pc == next
-                    && linked_slot != usize::MAX
-                    && cache.slots[linked_slot].pc.get() == next
-                    && cache.generations[linked_slot].get().2 == linked_identity
+                    && linked_slot != u32::MAX
+                    && cache.slots[linked_slot as usize].pc.get() == next
+                    && cache.generations[linked_slot as usize].get().2 == linked_identity as u64
                 {
-                    let entry = &cache.slots[linked_slot];
+                    let ls = linked_slot as usize;
+                    let entry = &cache.slots[ls];
                     if entry.validation_epoch.get() == self.decode_epoch
-                        || self.refresh_translation(next, linked_slot, entry)
+                        || self.refresh_translation(next, ls, entry)
                     {
-                        next_hint = Some(linked_slot);
+                        next_hint = Some(ls);
                     }
                 } else if let Some((target, _)) = self.translation_lookup(next) {
                     let cache = self.decoded.get().unwrap();
                     if cache.slots[slot].pc.get() == pc
                         && cache.generations[slot].get().2 == source_identity
                     {
-                        cache.links[slot].set((next, target, cache.generations[target].get().2));
+                        cache.links[slot].set((next, target as u32, cache.generations[target].get().2 as u32));
                     }
                     next_hint = Some(target);
                 } else {
@@ -1369,7 +1522,7 @@ impl Memory {
                 .map(|_| TranslationSlot {
                     validation_epoch: Cell::new(0),
                     pc: Cell::new(u64::MAX),
-                    ir: Cell::new(None),
+                    ir: Cell::new(super::cpu::ir::ScalarIr::NONE),
                     checked_ptr: Cell::new(std::ptr::null()),
                 })
                 .collect::<Vec<_>>()
@@ -1383,11 +1536,11 @@ impl Memory {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             segments: (0..BUILD_SLOTS)
-                .map(|_| RefCell::new(SegmentState::Unbuilt))
+                .map(|_| SegmentCell::unbuilt())
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             links: (0..BUILD_SLOTS)
-                .map(|_| Cell::new((u64::MAX, usize::MAX, 0)))
+                .map(|_| Cell::new(LINK_NONE))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             reuse: OnceCell::new(),
@@ -1410,12 +1563,12 @@ impl Memory {
         entry.validation_epoch.set(self.decode_epoch);
         cache.generations[slot].set((generation, second_generation, identity));
         entry.checked_ptr.set(std::ptr::null());
-        let old = cache.segments[slot].replace(SegmentState::Unbuilt);
+        let old = cache.segments[slot].replace(SegmentState::unbuilt());
         cache.drop_segment_state(old);
-        cache.links[slot].set((u64::MAX, usize::MAX, 0));
+        cache.links[slot].set(LINK_NONE);
         cache.instructions[slot].set(instruction);
         let ir = super::cpu::ir::ScalarIr::lower(&instruction);
-        entry.ir.set(ir);
+        entry.set_ir(ir);
         if let Some(stats) = &self.execution_stats {
             let mut value = stats.get();
             value.translations += 1;
@@ -1641,6 +1794,24 @@ impl Memory {
     pub fn fetch(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
         self.read_access(addr, out, EXECUTE)
     }
+    #[inline(always)]
+    fn refresh_read_tlb_if_allocated(&self, base: u64, ptr: *mut u8, was_zero: bool) {
+        if was_zero {
+            let idx = Self::tlb_index(base);
+            if self.read_tlb[idx].get().base == base {
+                self.read_tlb[idx].set(TlbEntry { base, ptr });
+            }
+        }
+    }
+    #[inline(always)]
+    fn is_zero_int(size: usize, value: u64) -> bool {
+        match size {
+            1 => value as u8 == 0,
+            2 => value as u16 == 0,
+            4 => value as u32 == 0,
+            _ => value == 0,
+        }
+    }
     fn read_access(&self, addr: u64, out: &mut [u8], access: u8) -> Result<(), String> {
         if BUILD_DIAGNOSTICS_V2 && access == READ {
             self.diagnostic_data(0, addr, out.len());
@@ -1670,7 +1841,7 @@ impl Memory {
             if access == READ {
                 self.read_tlb[Self::tlb_index(base)].set(TlbEntry {
                     base,
-                    ptr: page.data.as_mut_ptr(),
+                    ptr: page.data.as_read_ptr() as *mut u8,
                 });
             }
             out.copy_from_slice(&page.data[start..start + out.len()]);
@@ -1699,13 +1870,15 @@ impl Memory {
         start: usize,
         bytes: &[u8],
     ) -> bool {
-        let slice = &mut page.data[start..start + bytes.len()];
-        let changed = *slice != *bytes;
+        let changed = page.data[start..start + bytes.len()] != *bytes;
         if let Some(d) = diagnostics {
             d.borrow_mut().write(base, changed);
         }
         if changed {
-            slice.copy_from_slice(bytes);
+            let (ptr, _) = page.data.ensure_allocated();
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(start), bytes.len());
+            }
             // Skip decode_epoch bumps when bytes did not change or when no live
             // translation references this page since the last invalidation.
             return cached.get();
@@ -1739,23 +1912,39 @@ impl Memory {
                 .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
             Self::check_page(page, base, addr, WRITE)?;
             if page.generation != 0 {
-                if Self::write_code_bytes(
+                let was_zero = !page.data.is_allocated();
+                let need_invalidate = Self::write_code_bytes(
                     page,
                     cached,
                     self.diagnostics.as_ref(),
                     base,
                     start,
                     bytes,
-                ) {
+                );
+                let became_alloc = was_zero && page.data.is_allocated();
+                let alloc_ptr = if became_alloc {
+                    page.data.as_read_ptr() as *mut u8
+                } else {
+                    std::ptr::null_mut()
+                };
+                if need_invalidate {
                     let generation = self.invalidate_decode();
                     let (page, cached) = self.pages.get_mut_cached(&base).unwrap();
                     page.generation = generation;
                     cached.set(false);
+                } else {
+                    self.refresh_read_tlb_if_allocated(base, alloc_ptr, became_alloc);
                 }
                 return Ok(());
             }
-            let ptr = page.data.as_mut_ptr();
-            page.data[start..start + bytes.len()].copy_from_slice(bytes);
+            if !page.data.is_allocated() && bytes.iter().all(|&b| b == 0) {
+                return Ok(());
+            }
+            let (ptr, was_zero) = page.data.ensure_allocated();
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(start), bytes.len());
+            }
+            self.refresh_read_tlb_if_allocated(base, ptr, was_zero);
             self.write_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
             return Ok(());
         }
@@ -1770,6 +1959,7 @@ impl Memory {
             let n = (4096 - start).min(bytes.len() - offset);
             let src = &bytes[offset..offset + n];
             let (page, cached) = self.pages.get_mut_cached(&page_base).unwrap();
+            let was_zero = !page.data.is_allocated();
             if page.generation != 0 {
                 if Self::write_code_bytes(
                     page,
@@ -1780,9 +1970,30 @@ impl Memory {
                     src,
                 ) {
                     dirty_pages.push(page_base);
+                } else if was_zero && page.data.is_allocated() {
+                    let ptr = page.data.as_read_ptr() as *mut u8;
+                    let idx = Self::tlb_index(page_base);
+                    if self.read_tlb[idx].get().base == page_base {
+                        self.read_tlb[idx].set(TlbEntry {
+                            base: page_base,
+                            ptr,
+                        });
+                    }
                 }
-            } else {
-                page.data[start..start + n].copy_from_slice(src);
+            } else if !was_zero || src.iter().any(|&b| b != 0) {
+                let (ptr, became_alloc) = page.data.ensure_allocated();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(start), n);
+                }
+                if became_alloc {
+                    let idx = Self::tlb_index(page_base);
+                    if self.read_tlb[idx].get().base == page_base {
+                        self.read_tlb[idx].set(TlbEntry {
+                            base: page_base,
+                            ptr,
+                        });
+                    }
+                }
             }
             offset += n;
         }
@@ -1830,7 +2041,12 @@ impl Memory {
                 return None;
             }
             out.copy_from_slice(&page.data[start..start + out.len()]);
-            return Some(page.data.as_mut_ptr());
+            if !page.data.is_allocated() {
+                // Do not cache ZERO_PAGE in AOT's per-call read TLB (a later AOT
+                // write to this page would allocate without invalidating rd_tlb).
+                return Some(std::ptr::null_mut());
+            }
+            return Some(page.data.as_read_ptr() as *mut u8);
         }
         for p in (base..=(range.end - 1) & !(PAGE - 1)).step_by(PAGE as usize) {
             let page = self.pages.get(&p)?;
@@ -1867,8 +2083,15 @@ impl Memory {
                 return None;
             }
             if page.generation == 0 {
-                page.data[start..start + bytes.len()].copy_from_slice(bytes);
-                return Some(page.data.as_mut_ptr());
+                if !page.data.is_allocated() && bytes.iter().all(|&b| b == 0) {
+                    return Some(std::ptr::null_mut());
+                }
+                let (ptr, was_zero) = page.data.ensure_allocated();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(start), bytes.len());
+                }
+                self.refresh_read_tlb_if_allocated(base, ptr, was_zero);
+                return Some(ptr);
             }
             self.write(addr, bytes).ok()?;
             return Some(std::ptr::null_mut());
@@ -1921,9 +2144,15 @@ impl Memory {
         if let Err(e) = Self::check_page(page, base, addr, WRITE) {
             return NoncodeStoreResult::Fault(e);
         }
-        let ptr = page.data.as_mut_ptr();
-        page.data[start..start + 16].copy_from_slice(val);
+        if !page.data.is_allocated() && *val == [0u8; 16] {
+            return NoncodeStoreResult::Ok;
+        }
+        let (ptr, was_zero) = page.data.ensure_allocated();
+        unsafe {
+            std::ptr::copy_nonoverlapping(val.as_ptr(), ptr.add(start), 16);
+        }
         if !BUILD_DIAGNOSTICS_V2 {
+            self.refresh_read_tlb_if_allocated(base, ptr, was_zero);
             self.write_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
         }
         NoncodeStoreResult::Ok
@@ -1956,15 +2185,22 @@ impl Memory {
         if let Err(e) = Self::check_page(page, base, addr, WRITE) {
             return NoncodeStoreResult::Fault(e);
         }
-        let ptr = page.data.as_mut_ptr();
-        match size {
-            1 => page.data[start] = value as u8,
-            2 => page.data[start..start + 2].copy_from_slice(&(value as u16).to_le_bytes()),
-            4 => page.data[start..start + 4].copy_from_slice(&(value as u32).to_le_bytes()),
-            8 => page.data[start..start + 8].copy_from_slice(&value.to_le_bytes()),
-            _ => unreachable!(),
+        if !page.data.is_allocated() && Self::is_zero_int(size, value) {
+            return NoncodeStoreResult::Ok;
+        }
+        let (ptr, was_zero) = page.data.ensure_allocated();
+        unsafe {
+            let p = ptr.add(start);
+            match size {
+                1 => *p = value as u8,
+                2 => (p as *mut u16).write_unaligned((value as u16).to_le()),
+                4 => (p as *mut u32).write_unaligned((value as u32).to_le()),
+                8 => (p as *mut u64).write_unaligned(value.to_le()),
+                _ => unreachable!(),
+            }
         }
         if !BUILD_DIAGNOSTICS_V2 {
+            self.refresh_read_tlb_if_allocated(base, ptr, was_zero);
             self.write_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
         }
         NoncodeStoreResult::Ok
@@ -2006,13 +2242,25 @@ impl Memory {
         if let Err(e) = Self::check_page(page, base, addr, WRITE) {
             return NoncodeStoreResult::Fault(e);
         }
-        let ptr = page.data.as_mut_ptr();
-        match size {
-            1 => page.data[start] = value as u8,
-            2 => page.data[start..start + 2].copy_from_slice(&(value as u16).to_le_bytes()),
-            4 => page.data[start..start + 4].copy_from_slice(&(value as u32).to_le_bytes()),
-            8 => page.data[start..start + 8].copy_from_slice(&value.to_le_bytes()),
-            _ => unreachable!(),
+        if !page.data.is_allocated() && Self::is_zero_int(size, value) {
+            if !BUILD_DIAGNOSTICS_V2 {
+                self.read_tlb[Self::tlb_index(base)].set(TlbEntry {
+                    base,
+                    ptr: page.data.as_read_ptr() as *mut u8,
+                });
+            }
+            return NoncodeStoreResult::Ok;
+        }
+        let (ptr, _) = page.data.ensure_allocated();
+        unsafe {
+            let p = ptr.add(start);
+            match size {
+                1 => *p = value as u8,
+                2 => (p as *mut u16).write_unaligned((value as u16).to_le()),
+                4 => (p as *mut u32).write_unaligned((value as u32).to_le()),
+                8 => (p as *mut u64).write_unaligned(value.to_le()),
+                _ => unreachable!(),
+            }
         }
         if !BUILD_DIAGNOSTICS_V2 {
             let idx = Self::tlb_index(base);
@@ -2057,7 +2305,7 @@ impl Memory {
             .get(&base)
             .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
         Self::check_page(page, base, addr, READ)?;
-        let ptr = page.data.as_mut_ptr();
+        let ptr = page.data.as_read_ptr() as *mut u8;
         self.read_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
         Ok(match size {
             1 => page.data[start] as u64,
@@ -2123,29 +2371,49 @@ impl Memory {
         let result = update(value);
         Self::check_page(page, base, addr, WRITE)?;
         if page.generation != 0 {
+            let was_zero = !page.data.is_allocated();
             let bytes = result.to_le_bytes();
-            if Self::write_code_bytes(
+            let need_invalidate = Self::write_code_bytes(
                 page,
                 cached,
                 self.diagnostics.as_ref(),
                 base,
                 start,
                 &bytes[..size],
-            ) {
+            );
+            let became_alloc = was_zero && page.data.is_allocated();
+            let alloc_ptr = if became_alloc {
+                page.data.as_read_ptr() as *mut u8
+            } else {
+                std::ptr::null_mut()
+            };
+            if need_invalidate {
                 let generation = self.invalidate_decode();
                 let (page, cached) = self.pages.get_mut_cached(&base).unwrap();
                 page.generation = generation;
                 cached.set(false);
+            } else {
+                self.refresh_read_tlb_if_allocated(base, alloc_ptr, became_alloc);
             }
             return Ok(());
         }
-        let ptr = page.data.as_mut_ptr();
-        match size {
-            1 => page.data[start] = result as u8,
-            2 => page.data[start..start + 2].copy_from_slice(&(result as u16).to_le_bytes()),
-            4 => page.data[start..start + 4].copy_from_slice(&(result as u32).to_le_bytes()),
-            8 => page.data[start..start + 8].copy_from_slice(&result.to_le_bytes()),
-            _ => unreachable!(),
+        if !page.data.is_allocated() && Self::is_zero_int(size, result) {
+            self.read_tlb[Self::tlb_index(base)].set(TlbEntry {
+                base,
+                ptr: page.data.as_read_ptr() as *mut u8,
+            });
+            return Ok(());
+        }
+        let (ptr, _) = page.data.ensure_allocated();
+        unsafe {
+            let p = ptr.add(start);
+            match size {
+                1 => *p = result as u8,
+                2 => (p as *mut u16).write_unaligned((result as u16).to_le()),
+                4 => (p as *mut u32).write_unaligned((result as u32).to_le()),
+                8 => (p as *mut u64).write_unaligned(result.to_le()),
+                _ => unreachable!(),
+            }
         }
         let idx = Self::tlb_index(base);
         self.read_tlb[idx].set(TlbEntry { base, ptr });
@@ -2196,30 +2464,47 @@ impl Memory {
             .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
         Self::check_page(page, base, addr, WRITE)?;
         if page.generation != 0 {
+            let was_zero = !page.data.is_allocated();
             let bytes = value.to_le_bytes();
-            if Self::write_code_bytes(
+            let need_invalidate = Self::write_code_bytes(
                 page,
                 cached,
                 self.diagnostics.as_ref(),
                 base,
                 start,
                 &bytes[..size],
-            ) {
+            );
+            let became_alloc = was_zero && page.data.is_allocated();
+            let alloc_ptr = if became_alloc {
+                page.data.as_read_ptr() as *mut u8
+            } else {
+                std::ptr::null_mut()
+            };
+            if need_invalidate {
                 let generation = self.invalidate_decode();
                 let (page, cached) = self.pages.get_mut_cached(&base).unwrap();
                 page.generation = generation;
                 cached.set(false);
+            } else {
+                self.refresh_read_tlb_if_allocated(base, alloc_ptr, became_alloc);
             }
             return Ok(());
         }
-        let ptr = page.data.as_mut_ptr();
-        match size {
-            1 => page.data[start] = value as u8,
-            2 => page.data[start..start + 2].copy_from_slice(&(value as u16).to_le_bytes()),
-            4 => page.data[start..start + 4].copy_from_slice(&(value as u32).to_le_bytes()),
-            8 => page.data[start..start + 8].copy_from_slice(&value.to_le_bytes()),
-            _ => unreachable!(),
+        if !page.data.is_allocated() && Self::is_zero_int(size, value) {
+            return Ok(());
         }
+        let (ptr, was_zero) = page.data.ensure_allocated();
+        unsafe {
+            let p = ptr.add(start);
+            match size {
+                1 => *p = value as u8,
+                2 => (p as *mut u16).write_unaligned((value as u16).to_le()),
+                4 => (p as *mut u32).write_unaligned((value as u32).to_le()),
+                8 => (p as *mut u64).write_unaligned(value.to_le()),
+                _ => unreachable!(),
+            }
+        }
+        self.refresh_read_tlb_if_allocated(base, ptr, was_zero);
         self.write_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
         Ok(())
     }
@@ -2518,21 +2803,18 @@ mod reuse_tests {
         let cache = mem.decoded.get().unwrap();
         let slot = cache.find(PC).unwrap();
         let (g, g2, _) = cache.generations[slot].get();
-        cache.generations[slot].set((g, g2, u64::MAX));
-        cache.links[slot].set((PC, slot, 1));
+        cache.generations[slot].set((g, g2, u32::MAX as u64));
+        cache.links[slot].set((PC, slot as u32, 1));
         cache.save(slot, mem.decode_epoch, &mem.pages, u64::MAX);
         assert_eq!(cache.advance_identity(slot), 1);
-        assert!(cache
-            .links
-            .iter()
-            .all(|l| l.get() == (u64::MAX, usize::MAX, 0)));
+        assert!(cache.links.iter().all(|l| l.get() == LINK_NONE));
         if let Some(reuse) = cache.reuse.get() {
             assert!(reuse
                 .borrow()
                 .iter()
                 .flatten()
                 .flatten()
-                .all(|s| s.link == (u64::MAX, usize::MAX, 0)));
+                .all(|s| s.link == LINK_NONE));
         }
     }
     #[test]
@@ -2602,5 +2884,116 @@ mod reuse_tests {
             .map(|o| o.as_ref().map(|s| s.pc))
             .collect();
         assert_eq!(pcs, vec![Some(colliding[2]), Some(colliding[1])]);
+    }
+    #[test]
+    fn lazy_zero_pages_elide_zero_writes_and_refresh_read_tlb() {
+        let mut mem = Memory::default();
+        let base = 0x5_0000_0000;
+        let code_base = 0x5_0001_0000;
+        let multi_base = 0x5_0002_0000;
+        mem.map(base, PAGE, READ | WRITE).unwrap();
+        mem.map(code_base, PAGE, READ | WRITE | EXECUTE).unwrap();
+        mem.map(multi_base, PAGE * 2, READ | WRITE).unwrap();
+
+        // Untouched page starts unallocated; reading populates read_tlb with ZERO_PAGE.
+        assert!(!mem.pages.get(&base).unwrap().data.is_allocated());
+        assert_eq!(mem.read_int(base + 16, 8).unwrap(), 0);
+        assert!(!mem.pages.get(&base).unwrap().data.is_allocated());
+        assert_eq!(
+            mem.read_tlb[Memory::tlb_index(base)].get().base,
+            base
+        );
+        assert_eq!(
+            mem.read_tlb[Memory::tlb_index(base)].get().ptr as *const u8,
+            ZERO_PAGE.as_ptr()
+        );
+        assert_ne!(
+            mem.write_tlb[Memory::tlb_index(base)].get().base,
+            base
+        );
+
+        // Zero writes (including truncated upper bits) do not allocate or populate write_tlb.
+        mem.write(base + 8, &[0u8; 32]).unwrap();
+        mem.write_int(base + 16, 1, 0x100).unwrap();
+        mem.write_int(base + 16, 4, 0x1_0000_0000).unwrap();
+        assert!(matches!(
+            mem.write_int_noncode_slow(base + 24, 2, 0x1_0000),
+            NoncodeStoreResult::Ok
+        ));
+        assert!(matches!(
+            mem.write16_noncode_slow(base + 32, &[0u8; 16]),
+            NoncodeStoreResult::Ok
+        ));
+        mem.modify_int(base + 48, 8, |v| v).unwrap();
+        assert!(matches!(
+            mem.modify_int_noncode_slow(base + 56, 4, |v| v),
+            NoncodeStoreResult::Ok
+        ));
+        assert!(!mem.pages.get(&base).unwrap().data.is_allocated());
+        assert_ne!(
+            mem.write_tlb[Memory::tlb_index(base)].get().base,
+            base
+        );
+
+        // Non-zero write allocates AND refreshes read_tlb so the next read sees the new bytes.
+        mem.write_int(base + 16, 8, 0x1122_3344_5566_7788).unwrap();
+        assert!(mem.pages.get(&base).unwrap().data.is_allocated());
+        assert_ne!(
+            mem.read_tlb[Memory::tlb_index(base)].get().ptr as *const u8,
+            ZERO_PAGE.as_ptr()
+        );
+        assert_eq!(mem.read_int(base + 16, 8).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(
+            mem.write_tlb[Memory::tlb_index(base)].get().base,
+            base
+        );
+
+        // Multi-page zero write does not allocate; non-zero allocates and refreshes read_tlb.
+        assert_eq!(mem.read_int(multi_base + PAGE + 4, 4).unwrap(), 0);
+        mem.write(multi_base + PAGE - 8, &[0u8; 16]).unwrap();
+        assert!(!mem.pages.get(&multi_base).unwrap().data.is_allocated());
+        assert!(
+            !mem.pages
+                .get(&(multi_base + PAGE))
+                .unwrap()
+                .data
+                .is_allocated()
+        );
+        let mut span = [0u8; 16];
+        span[12] = 0xAB;
+        mem.write(multi_base + PAGE - 8, &span).unwrap();
+        assert!(!mem.pages.get(&multi_base).unwrap().data.is_allocated());
+        assert!(
+            mem.pages
+                .get(&(multi_base + PAGE))
+                .unwrap()
+                .data
+                .is_allocated()
+        );
+        assert_eq!(mem.read_int(multi_base + PAGE + 4, 4).unwrap(), 0xAB);
+
+        // Code page zero write stays unallocated; non-zero allocates and refreshes read_tlb.
+        assert_eq!(mem.read_int(code_base, 1).unwrap(), 0);
+        mem.write(code_base, &[0u8; 4]).unwrap();
+        assert!(!mem.pages.get(&code_base).unwrap().data.is_allocated());
+        mem.write(code_base, &[0x90]).unwrap();
+        assert!(mem.pages.get(&code_base).unwrap().data.is_allocated());
+        assert_eq!(mem.read_int(code_base, 1).unwrap(), 0x90);
+        assert_ne!(
+            mem.write_tlb[Memory::tlb_index(code_base)].get().base,
+            code_base
+        );
+
+        // Zero write to a guarded page still faults without allocating.
+        let guard_base = 0x5_0004_0000;
+        mem.map(guard_base, PAGE, READ | WRITE).unwrap();
+        mem.virtual_protect(
+            guard_base,
+            PAGE,
+            crate::mem::PAGE_READWRITE | crate::mem::PAGE_GUARD,
+        )
+        .unwrap();
+        assert!(mem.write_int(guard_base, 8, 0).is_err());
+        assert!(!mem.pages.get(&guard_base).unwrap().data.is_allocated());
     }
 }
