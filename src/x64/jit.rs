@@ -83,6 +83,8 @@ struct JitState {
     budget: u64,
     mem_ctx: *mut c_void,
     chained: u64,
+    ymm_zero_mask: u16,
+    _pad1: [u8; 6],
 }
 
 #[repr(C)]
@@ -116,6 +118,7 @@ const _: () = assert!(std::mem::offset_of!(JitState, retired) == 424);
 const _: () = assert!(std::mem::offset_of!(JitState, budget) == 432);
 const _: () = assert!(std::mem::offset_of!(JitState, mem_ctx) == 440);
 const _: () = assert!(std::mem::offset_of!(JitState, chained) == 448);
+const _: () = assert!(std::mem::offset_of!(JitState, ymm_zero_mask) == 456);
 const _: () = assert!(std::mem::offset_of!(JitMemOps, rd_tlb) == 32);
 const _: () = assert!(std::mem::offset_of!(JitMemOps, wr_tlb) == 40);
 
@@ -293,6 +296,7 @@ pub struct JitStats {
     pub calls: u64,
     pub chained_calls: u64,
     pub retired: u64,
+    pub patched_links: u64,
     pub faults: u64,
     pub tlb_misses: u64,
     pub compile_failures: u64,
@@ -471,6 +475,55 @@ mod codebuf {
             slab.used += aligned;
             Ok(dst)
         }
+
+        /// Patch an emitted unconditional `B` instruction in place to jump directly to `target`.
+        /// Returns `false` if `target` is out of ±128MB signed 26-bit branch range.
+        pub(super) fn patch_branch(&self, branch_ptr: *mut u32, target: *const u8) -> bool {
+            let diff_bytes = (target as isize).wrapping_sub(branch_ptr as isize);
+            if (diff_bytes & 3) != 0 {
+                return false;
+            }
+            let diff_words = diff_bytes >> 2;
+            if !(-(1 << 25)..(1 << 25)).contains(&diff_words) {
+                return false;
+            }
+            let insn: u32 = 0x1400_0000 | ((diff_words as u32) & 0x03ff_ffff);
+            #[cfg(target_os = "macos")]
+            {
+                let _guard = JitWriteGuard::enter();
+                unsafe {
+                    branch_ptr.write(insn);
+                    sys_icache_invalidate(branch_ptr.cast::<c_void>(), 4);
+                }
+                true
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let addr = branch_ptr as usize;
+                let Some(slab) = self
+                    .slabs
+                    .iter()
+                    .find(|s| addr >= s.ptr as usize && addr + 4 <= s.ptr as usize + s.len)
+                else {
+                    return false;
+                };
+                unsafe {
+                    let _ = libc::mprotect(
+                        slab.ptr.cast::<c_void>(),
+                        slab.len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    );
+                    branch_ptr.write(insn);
+                    flush_icache_aarch64(branch_ptr.cast::<u8>(), 4);
+                    let _ = libc::mprotect(
+                        slab.ptr.cast::<c_void>(),
+                        slab.len,
+                        libc::PROT_READ | libc::PROT_EXEC,
+                    );
+                }
+                true
+            }
+        }
     }
 }
 
@@ -495,6 +548,7 @@ pub struct JitRuntime {
     blocks: HashMap<u64, BlockEntry>,
     cold_hits: HashMap<u64, u16>,
     failed: HashMap<u64, ()>,
+    pending_links: HashMap<u64, Vec<*mut u32>>,
     fail_mnemonics: HashMap<Mnemonic, u64>,
     cache: Box<[CacheSlot; ENTRY_CACHE_SIZE]>,
     rd_tlb: Box<[TlbSlot; TLB_ENTRIES]>,
@@ -532,6 +586,7 @@ impl JitRuntime {
             blocks: HashMap::with_capacity(8192),
             cold_hits: HashMap::with_capacity(8192),
             failed: HashMap::new(),
+            pending_links: HashMap::new(),
             fail_mnemonics: HashMap::new(),
             cache: vec![CacheSlot::default(); ENTRY_CACHE_SIZE]
                 .into_boxed_slice()
@@ -578,6 +633,7 @@ impl JitRuntime {
         self.blocks.clear();
         self.cache.fill(CacheSlot::default());
         self.failed.clear();
+        self.pending_links.clear();
         self.cold_hits.clear();
         self.codebuf.clear();
     }
@@ -709,6 +765,32 @@ impl JitRuntime {
             code: code_ptr,
         };
         self.stats.blocks_compiled += 1;
+
+        // Patch outgoing static exits (including self-loops now that `rip` is in `self.blocks`).
+        for ex in meta.direct_exits {
+            if is_boundary(ex.target_rip) {
+                continue;
+            }
+            let branch_ptr = unsafe { (code_ptr as *mut u32).add(ex.branch_word_idx) };
+            if let Some(target_entry) = self.blocks.get(&ex.target_rip) {
+                if self.codebuf.patch_branch(branch_ptr, target_entry.code) {
+                    self.stats.patched_links += 1;
+                }
+            } else {
+                self.pending_links
+                    .entry(ex.target_rip)
+                    .or_default()
+                    .push(branch_ptr);
+            }
+        }
+        // Patch any previously compiled blocks waiting for `rip`.
+        if let Some(waiters) = self.pending_links.remove(&rip) {
+            for branch_ptr in waiters {
+                if self.codebuf.patch_branch(branch_ptr, code_ptr) {
+                    self.stats.patched_links += 1;
+                }
+            }
+        }
         Some(code_ptr)
     }
 
@@ -746,6 +828,8 @@ impl JitRuntime {
             budget: remaining.clamp(1, u64::MAX / 2),
             mem_ctx: std::ptr::null_mut(),
             chained: 0,
+            ymm_zero_mask: 0,
+            _pad1: [0; 6],
         };
         #[cfg(target_endian = "little")]
         unsafe {
@@ -855,6 +939,14 @@ impl JitRuntime {
             dst[8..16].copy_from_slice(&src.hi.to_le_bytes());
         }
         cpu.gs_base = state.gs_base;
+        if state.ymm_zero_mask != 0 {
+            let mut m = state.ymm_zero_mask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                cpu.ymm_hi[idx] = [0u8; 16];
+                m &= m - 1;
+            }
+        }
         cpu.rflags = (cpu.rflags & !ARITH_RFLAGS) | flags_to_rflags(state.flags);
         cpu.retired += state.retired;
         cpu.work += state.retired;
@@ -1286,5 +1378,148 @@ mod tests {
         regs[6] = 3;
         regs[7] = data_addr;
         run_diff(code, regs, [[0; 16]; 16], 0x202);
+    }
+
+    #[test]
+    fn jit_matches_interp_direct_chaining_loop() {
+        if !JitRuntime::is_supported() {
+            return;
+        }
+        // Tight countdown loop calling a helper and branching back directly:
+        // 0x00: call +8 (0x0d)
+        // 0x05: dec rcx
+        // 0x08: jnz -10 (0x00)
+        // 0x0a: jmp +6 (0x12 end)
+        // 0x0d: add rax, rbx
+        // 0x10: ret
+        let code: &[u8] = &[
+            0xe8, 0x07, 0x00, 0x00, 0x00, // 0x00: call 0x0c
+            0x48, 0xff, 0xc9, // 0x05: dec rcx
+            0x75, 0xf6, // 0x08: jnz 0x00
+            0xeb, 0x05, // 0x0a: jmp 0x11 (stop)
+            0x48, 0x01, 0xd8, // 0x0c: add rax, rbx
+            0xc3, // 0x0f: ret
+            0x90, // 0x10: nop
+        ];
+        let code_base = 0x10_0000u64;
+        let stack_base = 0x20_0000u64;
+        let stop_rip = code_base + code.len() as u64;
+        let setup = || {
+            let mut mem = Memory::default();
+            mem.map(code_base, PAGE, READ | WRITE | EXECUTE).unwrap();
+            mem.write(code_base, code).unwrap();
+            mem.protect(code_base, PAGE, READ | EXECUTE).unwrap();
+            mem.map(stack_base, PAGE * 2, READ | WRITE).unwrap();
+            let mut cpu = Cpu64::new(code_base, stack_base + PAGE + 0x800);
+            cpu.regs[0] = 5;
+            cpu.regs[1] = 25;
+            cpu.regs[3] = 7;
+            cpu.rflags = 0x202;
+            (cpu, mem)
+        };
+        let (mut cpu_i, mut mem_i) = setup();
+        while cpu_i.rip != stop_rip {
+            cpu_i.step_fallback(&mut mem_i).unwrap();
+        }
+        let (mut cpu_j, mut mem_j) = setup();
+        let mut jit = JitRuntime::new();
+        jit.set_hot_threshold(0);
+        while cpu_j.rip != stop_rip {
+            match jit.try_execute(&mut cpu_j, &mut mem_j, 500, |pc| pc == stop_rip) {
+                Some(true) | None => cpu_j.step_fallback(&mut mem_j).unwrap(),
+                Some(false) => {}
+            }
+        }
+        assert_eq!(cpu_j.regs, cpu_i.regs);
+        assert_eq!(cpu_j.rflags & ARITH_RFLAGS, cpu_i.rflags & ARITH_RFLAGS);
+        assert_eq!(cpu_j.retired, cpu_i.retired);
+        assert!(
+            jit.stats().patched_links >= 2,
+            "expected direct patched links >= 2, got {}",
+            jit.stats().patched_links
+        );
+    }
+
+    #[test]
+    fn jit_matches_interp_8_16_bit_shifts_and_flags() {
+        let code: &[u8] = &[
+            0xc0, 0xe0, 0x01, // shl al, 1
+            0xc0, 0xe8, 0x02, // shr al, 2
+            0xc0, 0xfb, 0x03, // sar bl, 3
+            0x66, 0xc1, 0xe2, 0x01, // shl dx, 1
+            0x66, 0xc1, 0xfe, 0x04, // sar si, 4
+            0x66, 0xd3, 0xef, // shr di, cl
+            0x48, 0x01, 0xd8, // add rax, rbx
+            0x48, 0x29, 0xd1, // sub rcx, rdx
+            0x48, 0x39, 0xf7, // cmp rdi, rsi
+            0x48, 0xff, 0xc0, // inc rax
+            0x48, 0xff, 0xc9, // dec rcx
+        ];
+        let mut regs = [0u64; 16];
+        regs[0] = 0x1122_3344_5566_77c5;
+        regs[1] = 2; // CL
+        regs[2] = 0x9ab0;
+        regs[3] = 0x80; // BL
+        regs[6] = 0xf080;
+        regs[7] = 0x8123;
+        run_diff(code, regs, [[0; 16]; 16], 0x202);
+    }
+
+    #[test]
+    fn jit_matches_interp_avx128_fma_and_ymm_zeroing() {
+        if !JitRuntime::is_supported() {
+            return;
+        }
+        let code: &[u8] = &[
+            0xc5, 0xf9, 0xef, 0xc0, // vpxor xmm0, xmm0, xmm0
+            0xc5, 0xf3, 0x59, 0xda, // vmulsd xmm3, xmm1, xmm2
+            0xc4, 0xe2, 0xf1, 0xa9, 0xe2, // vfmadd213sd xmm4, xmm1, xmm2
+            0xc4, 0xe2, 0xf1, 0xb9, 0xea, // vfmadd231sd xmm5, xmm1, xmm2
+            0xc4, 0xe2, 0xf1, 0xab, 0xf2, // vfmsub213sd xmm6, xmm1, xmm2
+            0xc5, 0xf3, 0x5c, 0xf9, // vsubsd xmm7, xmm1, xmm1
+            0xc5, 0xeb, 0x10, 0xc1, // vmovsd xmm0, xmm2, xmm1
+            0xc4, 0xe1, 0xf9, 0x6e, 0xc8, // vmovq xmm1, rax
+        ];
+        let code_base = 0x10_0000u64;
+        let stack_base = 0x20_0000u64;
+        let stop_rip = code_base + code.len() as u64;
+        let setup = || {
+            let mut mem = Memory::default();
+            mem.map(code_base, PAGE, READ | WRITE | EXECUTE).unwrap();
+            mem.write(code_base, code).unwrap();
+            mem.protect(code_base, PAGE, READ | EXECUTE).unwrap();
+            mem.map(stack_base, PAGE * 2, READ | WRITE).unwrap();
+            let mut cpu = Cpu64::new(code_base, stack_base + PAGE + 0x800);
+            cpu.regs[0] = 0x0123_4567_89ab_cdef;
+            for r in 0..16 {
+                cpu.ymm_hi[r] = [0xaa; 16];
+            }
+            cpu.xmm[1][0..8].copy_from_slice(&3.5f64.to_le_bytes());
+            cpu.xmm[1][8..16].copy_from_slice(&0x1122334455667788u64.to_le_bytes());
+            cpu.xmm[2][0..8].copy_from_slice(&2.25f64.to_le_bytes());
+            cpu.xmm[2][8..16].copy_from_slice(&0x99aabbccddeeff00u64.to_le_bytes());
+            cpu.xmm[4][0..8].copy_from_slice(&1.5f64.to_le_bytes());
+            cpu.xmm[5][0..8].copy_from_slice(&4.0f64.to_le_bytes());
+            cpu.xmm[6][0..8].copy_from_slice(&1.5f64.to_le_bytes());
+            (cpu, mem)
+        };
+        let (mut cpu_i, mut mem_i) = setup();
+        while cpu_i.rip != stop_rip {
+            cpu_i.step_fallback(&mut mem_i).unwrap();
+        }
+        let (mut cpu_j, mut mem_j) = setup();
+        let mut jit = JitRuntime::new();
+        jit.set_hot_threshold(0);
+        while cpu_j.rip != stop_rip {
+            match jit.try_execute(&mut cpu_j, &mut mem_j, 500, |pc| pc == stop_rip) {
+                Some(true) | None => cpu_j.step_fallback(&mut mem_j).unwrap(),
+                Some(false) => {}
+            }
+        }
+        assert_eq!(cpu_j.xmm, cpu_i.xmm, "XMM mismatch");
+        assert_eq!(cpu_j.ymm_hi, cpu_i.ymm_hi, "YMM_HI zeroing mismatch");
+        assert_eq!(cpu_j.ymm_hi[2], [0xaa; 16], "untouched ymm_hi[2] must be preserved");
+        assert_eq!(cpu_j.ymm_hi[0], [0; 16], "written ymm_hi[0] must be zeroed");
+        assert_eq!(cpu_j.ymm_hi[4], [0; 16], "written ymm_hi[4] must be zeroed");
     }
 }

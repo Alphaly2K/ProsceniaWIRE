@@ -141,9 +141,10 @@ pub unsafe extern "C" fn wire_dllhost_destroy(host: *mut WireDllHost) {
         if std::env::var_os("WIRE_JIT_STATS").is_some() {
             if let Some(st) = h.proc.jit_stats() {
                 eprintln!(
-                    "[WIRE-JIT] blocks={} inv={} calls={} chained={} retired={} faults={} tlb_misses={} fail={}",
+                    "[WIRE-JIT] blocks={} inv={} links={} calls={} chained={} retired={} faults={} tlb_misses={} fail={}",
                     st.blocks_compiled,
                     st.blocks_invalidated,
+                    st.patched_links,
                     st.calls,
                     st.chained_calls,
                     st.retired,
