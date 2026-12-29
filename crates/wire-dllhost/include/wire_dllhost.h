@@ -114,6 +114,8 @@ int32_t wire_dllhost_call_ex(
     size_t err_cap
 );
 
+int32_t wire_dllhost_set_jit_enabled(WireDllHost *host, int32_t enabled);
+
 uint64_t wire_dllhost_retired_instructions(const WireDllHost *host);
 
 #ifdef __cplusplus

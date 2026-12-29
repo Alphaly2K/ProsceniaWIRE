@@ -123,9 +123,36 @@ pub unsafe extern "C" fn wire_dllhost_load(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wire_dllhost_set_jit_enabled(host: *mut WireDllHost, enabled: i32) -> i32 {
+    if host.is_null() {
+        return 0;
+    }
+    if (*host).proc.set_jit_enabled(enabled != 0) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn wire_dllhost_destroy(host: *mut WireDllHost) {
     if !host.is_null() {
         let h = Box::from_raw(host);
+        if std::env::var_os("WIRE_JIT_STATS").is_some() {
+            if let Some(st) = h.proc.jit_stats() {
+                eprintln!(
+                    "[WIRE-JIT] blocks={} inv={} calls={} chained={} retired={} faults={} tlb_misses={} fail={}",
+                    st.blocks_compiled,
+                    st.blocks_invalidated,
+                    st.calls,
+                    st.chained_calls,
+                    st.retired,
+                    st.faults,
+                    st.tlb_misses,
+                    st.compile_failures
+                );
+            }
+        }
         if let Some(report) = h.proc.phase_timers_report(h.created_at.elapsed()) {
             eprintln!("{report}");
         }
