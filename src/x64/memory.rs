@@ -2012,6 +2012,10 @@ impl Memory {
         self.aot_mapping_epoch
     }
     #[inline(always)]
+    pub(crate) fn jit_code_epoch(&self) -> u64 {
+        self.decode_epoch
+    }
+    #[inline(always)]
     pub(crate) fn aot_inv_range(&self, epoch: u64) -> (u64, u64) {
         self.aot_inv_ring[(epoch as usize) & 15]
     }

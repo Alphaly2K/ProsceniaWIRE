@@ -151,6 +151,11 @@ pub unsafe extern "C" fn wire_dllhost_destroy(host: *mut WireDllHost) {
                     st.tlb_misses,
                     st.compile_failures
                 );
+                if let Some(hist) = h.proc.jit_fail_histogram() {
+                    if !hist.is_empty() {
+                        eprintln!("[WIRE-JIT-FAIL] {hist}");
+                    }
+                }
             }
         }
         if let Some(report) = h.proc.phase_timers_report(h.created_at.elapsed()) {

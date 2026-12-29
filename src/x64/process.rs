@@ -697,6 +697,9 @@ impl Process64 {
     pub fn jit_stats(&self) -> Option<super::jit::JitStats> {
         self.jit.as_ref().map(|j| j.stats())
     }
+    pub fn jit_fail_histogram(&self) -> Option<String> {
+        self.jit.as_ref().map(|j| j.format_fail_histogram())
+    }
     pub fn phase_timers_report(&self, total: std::time::Duration) -> Option<String> {
         self.phase_timers
             .as_ref()

@@ -2,12 +2,17 @@
 //!
 //! Disabled on iOS and non-AArch64 hosts (strict zero-JIT compliance). On macOS,
 //! Linux, and Android AArch64 hosts it compiles hot guest basic blocks into W^X
-//! executable memory with inline 2048-entry software TLB lookups, dead-flag
-//! elimination, block chaining, self-modifying-code invalidation, and exact
-//! interpreter fallback for unsupported instructions or `PAGE_GUARD` faults.
+//! executable memory with:
+//! - separated TLB epoch vs executable/SMC code epoch (no spurious cache wipes),
+//! - reusable AArch64 inline dispatcher trampoline with 65536-slot direct cache,
+//! - hoisted block-level budget checks and zero prologue/epilogue per block,
+//! - inline 2048-entry software TLB lookups preserving `PAGE_GUARD` & SMC safety,
+//! - dead-flag elimination and exact interpreter fallback on unsupported ops.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+
+use iced_x86::Mnemonic;
 
 use super::cpu::Cpu64;
 use super::memory::Memory;
@@ -19,7 +24,7 @@ const EXIT_FAULT: u32 = 3;
 
 const TLB_ENTRIES: usize = 2048;
 const TLB_MASK: usize = TLB_ENTRIES - 1;
-const ENTRY_CACHE_SIZE: usize = 16384;
+const ENTRY_CACHE_SIZE: usize = 65536;
 const ENTRY_CACHE_MASK: usize = ENTRY_CACHE_SIZE - 1;
 const ARITH_RFLAGS: u64 = 0x08d5;
 const PAGE_MASK: u64 = !0xfff;
@@ -48,18 +53,36 @@ impl Default for TlbSlot {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CacheSlot {
+    pub(super) rip: u64,
+    pub(super) code: *const u8,
+}
+
+impl Default for CacheSlot {
+    fn default() -> Self {
+        Self {
+            rip: u64::MAX,
+            code: std::ptr::null(),
+        }
+    }
+}
+
+#[repr(C)]
 struct JitState {
     gprs: [u64; 16],
     xmms: [V128Bits; 16],
     rip: u64,
     gs_base: u64,
     flags: u8,
-    _pad0: [u8; 7],
+    smc_exit: u8,
+    _pad0: [u8; 6],
     exit_target: u64,
     fault_rip: u64,
     retired: u64,
     budget: u64,
     mem_ctx: *mut c_void,
+    chained: u64,
 }
 
 #[repr(C)]
@@ -72,24 +95,38 @@ struct JitMemOps {
     wr_tlb: *mut TlbSlot,
 }
 
-type JitBlockFn = extern "C" fn(*mut JitState, *const JitMemOps) -> u32;
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+type JitEnterFn =
+    extern "C" fn(*mut JitState, *const JitMemOps, *const CacheSlot, *const u8) -> u32;
 
+const _: () = assert!(std::mem::size_of::<CacheSlot>() == 16);
+const _: () = assert!(std::mem::size_of::<[[u8; 16]; 16]>() == std::mem::size_of::<[V128Bits; 16]>());
 const _: () = assert!(std::mem::offset_of!(JitState, gprs) == 0);
 const _: () = assert!(std::mem::offset_of!(JitState, xmms) == 128);
 const _: () = assert!(std::mem::offset_of!(JitState, rip) == 384);
 const _: () = assert!(std::mem::offset_of!(JitState, gs_base) == 392);
 const _: () = assert!(std::mem::offset_of!(JitState, flags) == 400);
+const _: () = assert!(std::mem::offset_of!(JitState, smc_exit) == 401);
 const _: () = assert!(std::mem::offset_of!(JitState, exit_target) == 408);
 const _: () = assert!(std::mem::offset_of!(JitState, fault_rip) == 416);
 const _: () = assert!(std::mem::offset_of!(JitState, retired) == 424);
 const _: () = assert!(std::mem::offset_of!(JitState, budget) == 432);
 const _: () = assert!(std::mem::offset_of!(JitState, mem_ctx) == 440);
+const _: () = assert!(std::mem::offset_of!(JitState, chained) == 448);
 const _: () = assert!(std::mem::offset_of!(JitMemOps, rd_tlb) == 32);
 const _: () = assert!(std::mem::offset_of!(JitMemOps, wr_tlb) == 40);
 
 #[inline]
 fn tlb_index(page: u64) -> usize {
     (((page >> 12) ^ (page >> 23)) as usize) & TLB_MASK
+}
+
+#[inline]
+fn cache_index(rip: u64) -> usize {
+    ((rip ^ (rip >> 4)) as usize) & ENTRY_CACHE_MASK
 }
 
 #[inline]
@@ -144,6 +181,7 @@ struct MemCtx<'a> {
     mem: &'a mut Memory,
     rd_tlb: *mut TlbSlot,
     wr_tlb: *mut TlbSlot,
+    code_epoch: u64,
     misses: u64,
 }
 
@@ -193,6 +231,9 @@ extern "C" fn write_cb(ctx: *mut c_void, addr: u64, size: u32, val: u64) -> i32 
             };
         }
     }
+    if ctx.mem.jit_code_epoch() != ctx.code_epoch {
+        return 2;
+    }
     1
 }
 
@@ -238,6 +279,9 @@ extern "C" fn write128_cb(ctx: *mut c_void, addr: u64, val: V128Bits) -> i32 {
                 host: host_page,
             };
         }
+    }
+    if ctx.mem.jit_code_epoch() != ctx.code_epoch {
+        return 2;
     }
     1
 }
@@ -289,6 +333,7 @@ mod codebuf {
 
     pub(super) struct CodeBuffer {
         slabs: Vec<Slab>,
+        default_slab_size: usize,
     }
 
     #[cfg(target_os = "macos")]
@@ -333,11 +378,27 @@ mod codebuf {
 
     impl CodeBuffer {
         pub(super) fn new() -> Self {
-            Self { slabs: Vec::new() }
+            Self::with_slab_size(SLAB_SIZE)
+        }
+
+        pub(super) fn with_slab_size(default_slab_size: usize) -> Self {
+            Self {
+                slabs: Vec::new(),
+                default_slab_size,
+            }
+        }
+
+        pub(super) fn clear(&mut self) {
+            if self.slabs.len() > 1 {
+                self.slabs.truncate(1);
+            }
+            if let Some(s) = self.slabs.first_mut() {
+                s.used = 0;
+            }
         }
 
         fn alloc_slab(&mut self, min_bytes: usize) -> Result<(), String> {
-            let len = min_bytes.max(SLAB_SIZE).next_multiple_of(4096);
+            let len = min_bytes.max(self.default_slab_size).next_multiple_of(4096);
             #[cfg(target_os = "macos")]
             let ptr = unsafe {
                 libc::mmap(
@@ -418,9 +479,7 @@ mod codebuf {
     any(target_os = "macos", target_os = "linux", target_os = "android")
 ))]
 struct BlockEntry {
-    rip: u64,
-    func: JitBlockFn,
-    end_rip: u64,
+    code: *const u8,
 }
 
 #[cfg(all(
@@ -428,14 +487,21 @@ struct BlockEntry {
     any(target_os = "macos", target_os = "linux", target_os = "android")
 ))]
 pub struct JitRuntime {
+    // Dedicated slab for the reusable entry trampoline & inline dispatcher so
+    // `codebuf.clear()` never wipes it on SMC invalidation.
+    _tramp_buf: codebuf::CodeBuffer,
+    enter_fn: Option<JitEnterFn>,
     codebuf: codebuf::CodeBuffer,
     blocks: HashMap<u64, BlockEntry>,
     cold_hits: HashMap<u64, u16>,
     failed: HashMap<u64, ()>,
-    cache: Box<[Option<(u64, JitBlockFn)>; ENTRY_CACHE_SIZE]>,
+    fail_mnemonics: HashMap<Mnemonic, u64>,
+    cache: Box<[CacheSlot; ENTRY_CACHE_SIZE]>,
     rd_tlb: Box<[TlbSlot; TLB_ENTRIES]>,
     wr_tlb: Box<[TlbSlot; TLB_ENTRIES]>,
     tlb_epoch: u64,
+    code_epoch: u64,
+    code_epoch_init: bool,
     hot_threshold: u16,
     stats: JitStats,
 }
@@ -454,12 +520,20 @@ impl JitRuntime {
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(4);
+        let mut tramp_buf = codebuf::CodeBuffer::with_slab_size(4096);
+        let tramp = aarch64::emit_trampoline();
+        let enter_fn = tramp_buf.emit_words(&tramp.code_words).ok().map(|base| unsafe {
+            std::mem::transmute::<*const u8, JitEnterFn>(base.add(tramp.entry_offset * 4))
+        });
         Self {
+            _tramp_buf: tramp_buf,
+            enter_fn,
             codebuf: codebuf::CodeBuffer::new(),
-            blocks: HashMap::with_capacity(4096),
-            cold_hits: HashMap::with_capacity(4096),
+            blocks: HashMap::with_capacity(8192),
+            cold_hits: HashMap::with_capacity(8192),
             failed: HashMap::new(),
-            cache: vec![None; ENTRY_CACHE_SIZE]
+            fail_mnemonics: HashMap::new(),
+            cache: vec![CacheSlot::default(); ENTRY_CACHE_SIZE]
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),
@@ -472,6 +546,8 @@ impl JitRuntime {
                 .try_into()
                 .unwrap(),
             tlb_epoch: 0,
+            code_epoch: 0,
+            code_epoch_init: false,
             hot_threshold,
             stats: JitStats::default(),
         }
@@ -485,70 +561,97 @@ impl JitRuntime {
         self.stats
     }
 
+    pub fn format_fail_histogram(&self) -> String {
+        let mut entries: Vec<(Mnemonic, u64)> =
+            self.fail_mnemonics.iter().map(|(&m, &c)| (m, c)).collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        entries
+            .into_iter()
+            .take(12)
+            .map(|(m, c)| format!("{m:?}={c}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn invalidate_all_code(&mut self) {
+        self.stats.blocks_invalidated += self.blocks.len() as u64;
+        self.blocks.clear();
+        self.cache.fill(CacheSlot::default());
+        self.failed.clear();
+        self.cold_hits.clear();
+        self.codebuf.clear();
+    }
+
     fn sync_epoch(&mut self, mem: &Memory) {
+        // 1. TLB epoch tracks all mapping/guard changes; never wipes compiled code!
         let epoch = mem.aot_epoch();
-        if epoch == self.tlb_epoch {
-            return;
-        }
-        let delta = epoch.wrapping_sub(self.tlb_epoch);
-        let mut full = delta > 16;
-        if !full {
-            for step in 0..delta {
-                let (s, e) = mem.aot_inv_range(self.tlb_epoch.wrapping_add(step));
-                if (s == 0 && e == u64::MAX) || e <= s {
-                    full = true;
-                    break;
-                }
-                let p0 = s & PAGE_MASK;
-                let p1 = e.saturating_add(4095) & PAGE_MASK;
-                if (p1 - p0) / 4096 > 64 {
-                    full = true;
-                    break;
-                }
-                let mut p = p0;
-                while p < p1 {
-                    let idx = tlb_index(p);
-                    if self.rd_tlb[idx].page == p {
-                        self.rd_tlb[idx] = TlbSlot::default();
+        if epoch != self.tlb_epoch {
+            let delta = epoch.wrapping_sub(self.tlb_epoch);
+            let mut full = delta == 0 || delta > 16;
+            if !full {
+                let mut total_pages = 0u64;
+                for step in 0..delta {
+                    let (s, e) = mem.aot_inv_range(self.tlb_epoch.wrapping_add(step));
+                    if (s == 0 && e == u64::MAX) || e <= s {
+                        full = true;
+                        break;
                     }
-                    if self.wr_tlb[idx].page == p {
-                        self.wr_tlb[idx] = TlbSlot::default();
+                    let p0 = s & PAGE_MASK;
+                    let p1 = e.saturating_add(4095) & PAGE_MASK;
+                    total_pages = total_pages.saturating_add((p1 - p0) / 4096);
+                    if total_pages > 64 {
+                        full = true;
+                        break;
                     }
-                    p = p.wrapping_add(4096);
                 }
-                let prev = self.blocks.len();
-                self.blocks.retain(|_, b| b.end_rip <= s || b.rip >= e);
-                if self.blocks.len() != prev {
-                    self.stats.blocks_invalidated += (prev - self.blocks.len()) as u64;
-                    self.cache.fill(None);
+                if !full {
+                    for step in 0..delta {
+                        let (s, e) = mem.aot_inv_range(self.tlb_epoch.wrapping_add(step));
+                        let mut p = s & PAGE_MASK;
+                        let end = e.saturating_add(4095) & PAGE_MASK;
+                        while p < end {
+                            let idx = tlb_index(p);
+                            if self.rd_tlb[idx].page == p {
+                                self.rd_tlb[idx] = TlbSlot::default();
+                            }
+                            if self.wr_tlb[idx].page == p {
+                                self.wr_tlb[idx] = TlbSlot::default();
+                            }
+                            p = p.wrapping_add(4096);
+                        }
+                    }
                 }
-                self.failed.retain(|&r, _| r < s || r >= e);
-                self.cold_hits.retain(|&r, _| r < s || r >= e);
             }
+            if full {
+                self.rd_tlb.fill(TlbSlot::default());
+                self.wr_tlb.fill(TlbSlot::default());
+            }
+            self.tlb_epoch = epoch;
         }
-        if full {
-            self.rd_tlb.fill(TlbSlot::default());
-            self.wr_tlb.fill(TlbSlot::default());
-            self.stats.blocks_invalidated += self.blocks.len() as u64;
-            self.blocks.clear();
-            self.cache.fill(None);
-            self.failed.clear();
-            self.cold_hits.clear();
+
+        // 2. Code epoch tracks strictly executable mapping changes and SMC writes.
+        let ce = mem.jit_code_epoch();
+        if !self.code_epoch_init {
+            self.code_epoch = ce;
+            self.code_epoch_init = true;
+        } else if ce != self.code_epoch {
+            self.invalidate_all_code();
+            self.code_epoch = ce;
         }
-        self.tlb_epoch = epoch;
     }
 
     #[inline(always)]
-    fn lookup_cached(&mut self, rip: u64) -> Option<JitBlockFn> {
-        let slot = (rip as usize) & ENTRY_CACHE_MASK;
-        if let Some((cached_rip, f)) = self.cache[slot] {
-            if cached_rip == rip {
-                return Some(f);
-            }
+    fn lookup_cached(&mut self, rip: u64) -> Option<*const u8> {
+        let slot = cache_index(rip);
+        if self.cache[slot].rip == rip {
+            return Some(self.cache[slot].code);
         }
         let entry = self.blocks.get(&rip)?;
-        self.cache[slot] = Some((rip, entry.func));
-        Some(entry.func)
+        self.cache[slot] = CacheSlot {
+            rip,
+            code: entry.code,
+        };
+        Some(entry.code)
     }
 
     fn get_or_compile(
@@ -556,9 +659,9 @@ impl JitRuntime {
         rip: u64,
         mem: &mut Memory,
         is_boundary: &impl Fn(u64) -> bool,
-    ) -> Option<JitBlockFn> {
-        if let Some(f) = self.lookup_cached(rip) {
-            return Some(f);
+    ) -> Option<*const u8> {
+        if let Some(code) = self.lookup_cached(rip) {
+            return Some(code);
         }
         if self.failed.contains_key(&rip) {
             return None;
@@ -576,15 +679,19 @@ impl JitRuntime {
         }
         let page_end = (rip & PAGE_MASK) + 4096;
         let max_len = (page_end - rip) as usize;
-        let mut buf = vec![0u8; max_len];
-        if mem.aot_read_checked(rip, &mut buf).is_none() {
+        let mut buf = [0u8; 4096];
+        let slice = &mut buf[..max_len];
+        if mem.aot_read_checked(rip, slice).is_none() {
             return None;
         }
-        let meta = match aarch64::compile_block(rip, &buf, is_boundary) {
-            Some(m) => m,
-            None => {
+        let meta = match aarch64::compile_block(rip, slice, is_boundary) {
+            Ok(m) => m,
+            Err(fail_mnem) => {
                 self.failed.insert(rip, ());
                 self.stats.compile_failures += 1;
+                if let Some(mnem) = fail_mnem {
+                    *self.fail_mnemonics.entry(mnem).or_insert(0) += 1;
+                }
                 return None;
             }
         };
@@ -596,25 +703,20 @@ impl JitRuntime {
                 return None;
             }
         };
-        let func: JitBlockFn = unsafe { std::mem::transmute(code_ptr) };
-        self.blocks.insert(
+        self.blocks.insert(rip, BlockEntry { code: code_ptr });
+        self.cache[cache_index(rip)] = CacheSlot {
             rip,
-            BlockEntry {
-                rip,
-                func,
-                end_rip: meta.end_rip,
-            },
-        );
-        self.cache[(rip as usize) & ENTRY_CACHE_MASK] = Some((rip, func));
+            code: code_ptr,
+        };
         self.stats.blocks_compiled += 1;
-        Some(func)
+        Some(code_ptr)
     }
 
     /// Returns:
     /// - `None` when `cpu.rip` is not compiled/hot yet (caller runs interpreter).
     /// - `Some(false)` when JIT executed >= 1 instruction cleanly.
-    /// - `Some(true)` when JIT hit a memory fault / `PAGE_GUARD` at exact `cpu.rip`
-    ///   (caller must invoke `cpu.step_fallback(mem)`).
+    /// - `Some(true)` when JIT hit a memory fault / `PAGE_GUARD` / `#DE` or unsupported
+    ///   instruction at exact `cpu.rip` (caller must invoke `cpu.step_fallback(mem)`).
     pub fn try_execute(
         &mut self,
         cpu: &mut Cpu64,
@@ -622,41 +724,55 @@ impl JitRuntime {
         remaining: u64,
         is_boundary: impl Fn(u64) -> bool,
     ) -> Option<bool> {
+        let enter_fn = self.enter_fn?;
         let rip = cpu.rip;
         if is_boundary(rip) {
             return None;
         }
         self.sync_epoch(mem);
-        let first_fn = self.get_or_compile(rip, mem, &is_boundary)?;
+        let first_code = self.get_or_compile(rip, mem, &is_boundary)?;
 
-        let mut xmms = [V128Bits::default(); 16];
-        for (dst, src) in xmms.iter_mut().zip(cpu.xmm.iter()) {
+        let mut state = JitState {
+            gprs: cpu.regs,
+            xmms: [V128Bits::default(); 16],
+            rip,
+            gs_base: cpu.gs_base,
+            flags: rflags_to_flags(cpu.rflags),
+            smc_exit: 0,
+            _pad0: [0; 6],
+            exit_target: 0,
+            fault_rip: 0,
+            retired: 0,
+            budget: remaining.clamp(1, u64::MAX / 2),
+            mem_ctx: std::ptr::null_mut(),
+            chained: 0,
+        };
+        #[cfg(target_endian = "little")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cpu.xmm.as_ptr() as *const u8,
+                state.xmms.as_mut_ptr() as *mut u8,
+                16 * 16,
+            );
+        }
+        #[cfg(not(target_endian = "little"))]
+        for (dst, src) in state.xmms.iter_mut().zip(cpu.xmm.iter()) {
             *dst = V128Bits {
                 lo: u64::from_le_bytes(src[..8].try_into().unwrap()),
                 hi: u64::from_le_bytes(src[8..16].try_into().unwrap()),
             };
         }
+
         let rd_tlb_ptr = self.rd_tlb.as_mut_ptr();
         let wr_tlb_ptr = self.wr_tlb.as_mut_ptr();
         let mut ctx = MemCtx {
             mem,
             rd_tlb: rd_tlb_ptr,
             wr_tlb: wr_tlb_ptr,
+            code_epoch: self.code_epoch,
             misses: 0,
         };
-        let mut state = JitState {
-            gprs: cpu.regs,
-            xmms,
-            rip,
-            gs_base: cpu.gs_base,
-            flags: rflags_to_flags(cpu.rflags),
-            _pad0: [0; 7],
-            exit_target: 0,
-            fault_rip: 0,
-            retired: 0,
-            budget: remaining.clamp(1, u64::MAX / 2),
-            mem_ctx: (&mut ctx as *mut MemCtx<'_>).cast(),
-        };
+        state.mem_ctx = (&mut ctx as *mut MemCtx<'_>).cast();
         let ops = JitMemOps {
             read: read_cb,
             write: write_cb,
@@ -666,29 +782,47 @@ impl JitRuntime {
             wr_tlb: wr_tlb_ptr,
         };
 
-        let mut cur_fn = first_fn;
+        let mut cur_code = first_code;
         let mut needs_fallback = false;
         let final_rip = loop {
-            match cur_fn(&mut state, &ops) {
+            let rc = enter_fn(&mut state, &ops, self.cache.as_ptr(), cur_code);
+            match rc {
                 EXIT_CHAIN => {
                     let next = state.exit_target;
+                    let smc = state.smc_exit != 0;
+                    state.smc_exit = 0;
+                    if smc {
+                        let mem_ptr: *const Memory = ctx.mem;
+                        unsafe { self.sync_epoch(&*mem_ptr) };
+                        ctx.code_epoch = self.code_epoch;
+                    }
                     if state.retired >= state.budget || is_boundary(next) {
                         break next;
                     }
-                    // Only chain to already-compiled blocks without leaving the fast loop
-                    // if the epoch hasn't changed due to self-modifying code.
-                    let epoch_now = ctx.mem.aot_epoch();
-                    if epoch_now != self.tlb_epoch {
-                        break next;
-                    }
-                    let Some(next_fn) = self.lookup_cached(next) else {
+                    // If `enter_fn` exited because `next` wasn't cached (or SMC cleared code),
+                    // try compiling/fetching directly without round-tripping through Cpu64!
+                    let mem_ref: &mut Memory = unsafe { &mut *(ctx.mem as *mut Memory) };
+                    let mem_ro: *const Memory = mem_ref;
+                    unsafe { self.sync_epoch(&*mem_ro) };
+                    ctx.code_epoch = self.code_epoch;
+                    let Some(next_code) = self.get_or_compile(next, mem_ref, &is_boundary) else {
                         break next;
                     };
                     state.rip = next;
-                    cur_fn = next_fn;
-                    self.stats.chained_calls += 1;
+                    cur_code = next_code;
+                    state.chained = state.chained.wrapping_add(1);
                 }
-                EXIT_BUDGET => break state.rip,
+                EXIT_BUDGET => {
+                    if state.retired == 0 {
+                        let end_mem: *const Memory = ctx.mem;
+                        unsafe {
+                            self.sync_epoch(&*end_mem);
+                        }
+                        self.stats.tlb_misses += ctx.misses;
+                        return None;
+                    }
+                    break state.rip;
+                }
                 EXIT_FAULT => {
                     self.stats.faults += 1;
                     needs_fallback = true;
@@ -707,6 +841,15 @@ impl JitRuntime {
         }
 
         cpu.regs = state.gprs;
+        #[cfg(target_endian = "little")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                state.xmms.as_ptr() as *const u8,
+                cpu.xmm.as_mut_ptr() as *mut u8,
+                16 * 16,
+            );
+        }
+        #[cfg(not(target_endian = "little"))]
         for (dst, src) in cpu.xmm.iter_mut().zip(state.xmms.iter()) {
             dst[..8].copy_from_slice(&src.lo.to_le_bytes());
             dst[8..16].copy_from_slice(&src.hi.to_le_bytes());
@@ -718,6 +861,7 @@ impl JitRuntime {
         cpu.rip = final_rip;
 
         self.stats.calls += 1;
+        self.stats.chained_calls += state.chained;
         self.stats.retired += state.retired;
         self.stats.tlb_misses += tlb_misses;
 
@@ -746,6 +890,9 @@ impl JitRuntime {
     pub fn stats(&self) -> JitStats {
         JitStats::default()
     }
+    pub fn format_fail_histogram(&self) -> String {
+        String::new()
+    }
     pub fn try_execute(
         &mut self,
         _cpu: &mut Cpu64,
@@ -768,7 +915,13 @@ mod tests {
     use super::*;
     use crate::x64::memory::{EXECUTE, PAGE, READ, WRITE};
 
-    fn run_diff(code: &[u8], init_regs: [u64; 16], init_xmm: [[u8; 16]; 16], init_rflags: u64) {
+    fn run_diff_with_budget(
+        code: &[u8],
+        init_regs: [u64; 16],
+        init_xmm: [[u8; 16]; 16],
+        init_rflags: u64,
+        budget_step: u64,
+    ) {
         if !JitRuntime::is_supported() {
             return;
         }
@@ -794,7 +947,7 @@ mod tests {
 
         let (mut cpu_i, mut mem_i) = setup(init_regs, init_xmm, init_rflags);
         let mut steps = 0;
-        while cpu_i.rip != stop_rip && steps < 200 {
+        while cpu_i.rip != stop_rip && steps < 400 {
             cpu_i.step_fallback(&mut mem_i).unwrap();
             steps += 1;
         }
@@ -804,8 +957,8 @@ mod tests {
         let mut jit = JitRuntime::new();
         jit.set_hot_threshold(0);
         let mut jsteps = 0;
-        while cpu_j.rip != stop_rip && jsteps < 200 {
-            match jit.try_execute(&mut cpu_j, &mut mem_j, 500, |pc| pc == stop_rip) {
+        while cpu_j.rip != stop_rip && jsteps < 400 {
+            match jit.try_execute(&mut cpu_j, &mut mem_j, budget_step, |pc| pc == stop_rip) {
                 Some(true) => cpu_j.step_fallback(&mut mem_j).unwrap(),
                 Some(false) => {}
                 None => cpu_j.step_fallback(&mut mem_j).unwrap(),
@@ -813,8 +966,8 @@ mod tests {
             jsteps += 1;
         }
         assert_eq!(cpu_j.rip, stop_rip, "JIT did not reach stop_rip");
-        assert_eq!(cpu_j.regs, cpu_i.regs, "GPR mismatch");
-        assert_eq!(cpu_j.xmm, cpu_i.xmm, "XMM mismatch");
+        assert_eq!(cpu_j.regs, cpu_i.regs, "GPR mismatch:\n  jit={:?}\n  int={:?}", cpu_j.regs, cpu_i.regs);
+        assert_eq!(cpu_j.xmm, cpu_i.xmm, "XMM mismatch:\n  jit={:?}\n  int={:?}", cpu_j.xmm, cpu_i.xmm);
         assert_eq!(
             cpu_j.rflags & ARITH_RFLAGS,
             cpu_i.rflags & ARITH_RFLAGS,
@@ -822,13 +975,16 @@ mod tests {
             cpu_j.rflags & ARITH_RFLAGS,
             cpu_i.rflags & ARITH_RFLAGS
         );
+        assert_eq!(cpu_j.retired, cpu_i.retired, "retired mismatch");
         assert!(jit.stats().blocks_compiled >= 1);
+    }
+
+    fn run_diff(code: &[u8], init_regs: [u64; 16], init_xmm: [[u8; 16]; 16], init_rflags: u64) {
+        run_diff_with_budget(code, init_regs, init_xmm, init_rflags, 500);
     }
 
     #[test]
     fn jit_matches_interp_alu_flags_shifts_imul() {
-        // mov eax, 0x7fffffff; add eax, 1; inc rax; dec rax; sub rbx, rcx;
-        // shl rdx, 3; sar rsi, 2; imul rdi, rbx, 7; bswap r8d; cqo; cmovne r9, r10
         let code: &[u8] = &[
             0xb8, 0xff, 0xff, 0xff, 0x7f, // mov eax, 0x7fffffff
             0x83, 0xc0, 0x01, // add eax, 1
@@ -852,12 +1008,12 @@ mod tests {
         regs[9] = 111;
         regs[10] = 999;
         run_diff(code, regs, [[0; 16]; 16], 0x202);
+        // Verify exact block-budget boundary splitting as well.
+        run_diff_with_budget(code, regs, [[0; 16]; 16], 0x202, 5);
     }
 
     #[test]
     fn jit_matches_interp_call_ret_and_stack() {
-        // call +5 (to helper), add rax, 10, jmp end
-        // helper: push rbx; mov rbx, 32; add rax, rbx; pop rbx; ret
         let code: &[u8] = &[
             0xe8, 0x06, 0x00, 0x00, 0x00, // 0x00: call +6 -> 0x0b
             0x48, 0x83, 0xc0, 0x0a, // 0x05: add rax, 10
@@ -891,6 +1047,84 @@ mod tests {
     }
 
     #[test]
+    fn jit_matches_interp_extended_sse_and_bitops() {
+        let code: &[u8] = &[
+            0x66, 0x48, 0x0f, 0x6e, 0xc3, // movq xmm0, rbx
+            0x66, 0x0f, 0x6e, 0xc8, // movd xmm1, eax
+            0x66, 0x0f, 0xef, 0xd2, // pxor xmm2, xmm2
+            0x66, 0x0f, 0xeb, 0xd0, // por xmm2, xmm0
+            0x66, 0x0f, 0xdb, 0xd0, // pand xmm2, xmm0
+            0x66, 0x0f, 0xdf, 0xd1, // pandn xmm2, xmm1
+            0xf2, 0x0f, 0x51, 0xdb, // sqrtsd xmm3, xmm3
+            0xf2, 0x0f, 0x5d, 0xdc, // minsd xmm3, xmm4
+            0xf2, 0x0f, 0x5f, 0xdd, // maxsd xmm3, xmm5
+            0xf2, 0x0f, 0x2c, 0xf3, // cvttsd2si esi, xmm3
+            0xf2, 0x48, 0x0f, 0x2c, 0xfd, // cvttsd2si rdi, xmm5
+            0x48, 0xc1, 0xc0, 0x05, // rol rax, 5
+            0x48, 0xc1, 0xc9, 0x03, // ror rcx, 3
+            0x4c, 0x0f, 0xa3, 0xca, // bt rdx, r9
+            0xf3, 0x4d, 0x0f, 0xb8, 0xd0, // popcnt r10, r8
+            0x4d, 0x0f, 0xbc, 0xd8, // bsf r11, r8
+            0x4d, 0x0f, 0xbd, 0xe0, // bsr r12, r8
+            0x4c, 0x87, 0xeb, // xchg rbx, r13
+            0x48, 0x0f, 0xc1, 0xc6, // xadd rsi, rax
+            0x48, 0x0f, 0xb1, 0xf7, // cmpxchg rdi, rsi
+            0x0f, 0x2f, 0xc1, // comiss xmm0, xmm1
+        ];
+        let mut regs = [0u64; 16];
+        regs[0] = 0x1234_5678_9abc_def0;
+        regs[1] = 0xf0e1_d2c3_b4a5_9687;
+        regs[2] = 0b1010_0101;
+        regs[3] = 0x4022_0000_0000_0000;
+        regs[8] = 0x00f0_0010_0000_0100;
+        regs[9] = 5;
+        regs[13] = 0x4242;
+        let mut xmms = [[0u8; 16]; 16];
+        xmms[3][..8].copy_from_slice(&9.0f64.to_le_bytes());
+        xmms[4][..8].copy_from_slice(&2.5f64.to_le_bytes());
+        xmms[5][..8].copy_from_slice(&f64::NAN.to_le_bytes());
+        run_diff(code, regs, xmms, 0x202);
+    }
+
+    #[test]
+    fn jit_matches_interp_mul_div_idiv_and_de_fallback() {
+        // Test MUL, DIV, IDIV normal cases.
+        let code: &[u8] = &[
+            0x48, 0xf7, 0xe3, // mul rbx
+            0x48, 0x31, 0xd2, // xor rdx, rdx
+            0x48, 0xf7, 0xf1, // div rcx
+            0x48, 0x99, // cqo
+            0x48, 0xf7, 0xfe, // idiv rsi
+        ];
+        let mut regs = [0u64; 16];
+        regs[0] = 12345;
+        regs[3] = 6789;
+        regs[1] = 17;
+        regs[6] = (-7i64) as u64;
+        run_diff(code, regs, [[0; 16]; 16], 0x202);
+
+        // Divide by zero must trigger fault fallback at exact RIP.
+        if !JitRuntime::is_supported() {
+            return;
+        }
+        let code_base = 0x10_0000u64;
+        let div0: &[u8] = &[0x48, 0xf7, 0xf1]; // div rcx
+        let mut mem = Memory::default();
+        mem.map(code_base, PAGE, READ | WRITE | EXECUTE).unwrap();
+        mem.write(code_base, div0).unwrap();
+        mem.protect(code_base, PAGE, READ | EXECUTE).unwrap();
+        let mut cpu = Cpu64::new(code_base, 0x20_0000);
+        cpu.regs[0] = 10;
+        cpu.regs[1] = 0;
+        let mut jit = JitRuntime::new();
+        jit.set_hot_threshold(0);
+        let res = jit.try_execute(&mut cpu, &mut mem, 10, |pc| pc == code_base + 3);
+        assert_eq!(res, Some(true));
+        assert_eq!(cpu.rip, code_base);
+        assert!(cpu.step_fallback(&mut mem).is_err());
+    }
+
+    #[test]
     fn jit_preserves_page_guard_fault_and_invalidates_smc() {
         if !JitRuntime::is_supported() {
             return;
@@ -921,10 +1155,19 @@ mod tests {
         let err = cpu.step_fallback(&mut mem).unwrap_err();
         assert!(err.contains("guard-page"), "expected guard fault, got {err}");
 
+        // Non-exec data page map/unmap must NOT invalidate compiled blocks!
+        let compiled_before = jit.stats().blocks_compiled;
+        let inv_before = jit.stats().blocks_invalidated;
+        let scratch = 0x50_0000u64;
+        mem.map(scratch, PAGE, READ | WRITE).unwrap();
+        mem.unmap(scratch, PAGE).unwrap();
+        jit.sync_epoch(&mem);
+        assert_eq!(jit.stats().blocks_invalidated, inv_before, "data unmap must not wipe code cache");
+        assert!(compiled_before >= 1);
+
         // Self-modifying code invalidation test:
         mem.protect(code_base, PAGE, READ | WRITE).unwrap();
-        // Rewrite to mov eax, 42
-        mem.write(code_base, &[0xb8, 42, 0, 0, 0]).unwrap();
+        mem.write(code_base, &[0xb8, 42, 0, 0, 0]).unwrap(); // mov eax, 42
         mem.protect(code_base, PAGE, READ | EXECUTE).unwrap();
         cpu.rip = code_base;
         cpu.regs[0] = 0;
