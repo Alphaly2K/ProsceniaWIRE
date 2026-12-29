@@ -492,6 +492,113 @@ impl Asm {
         // UMOV Wd, Vn.B[0]
         self.emit(0x0e01_3c00 | (vn << 5) | rd);
     }
+    fn movi_zero_16b(&mut self, vd: u32) {
+        self.emit(0x4f00_e400 | vd);
+    }
+    fn bsl_16b(&mut self, vd: u32, vn: u32, vm: u32) {
+        // Per bit: vd ? vn : vm
+        self.emit(0x6e60_1c00 | (vm << 16) | (vn << 5) | vd);
+    }
+    fn fadd_v(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+        let sz = if is_f64 { 1u32 } else { 0u32 };
+        self.emit(0x4e20_d400 | (sz << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn fsub_v(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+        let sz = if is_f64 { 1u32 } else { 0u32 };
+        self.emit(0x4ea0_d400 | (sz << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn fmul_v(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+        let sz = if is_f64 { 1u32 } else { 0u32 };
+        self.emit(0x6e20_dc00 | (sz << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn fdiv_v(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+        let sz = if is_f64 { 1u32 } else { 0u32 };
+        self.emit(0x6e20_fc00 | (sz << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn fsqrt_v(&mut self, is_f64: bool, vd: u32, vn: u32) {
+        let sz = if is_f64 { 1u32 } else { 0u32 };
+        self.emit(0x6ea1_f800 | (sz << 22) | (vn << 5) | vd);
+    }
+    fn fcmgt_v(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+        let sz = if is_f64 { 1u32 } else { 0u32 };
+        self.emit(0x6ea0_e400 | (sz << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn fcmge_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x6e20_e400 | (vm << 16) | (vn << 5) | vd);
+    }
+    fn scvtf_4s(&mut self, vd: u32, vn: u32) {
+        self.emit(0x4e21_d800 | (vn << 5) | vd);
+    }
+    fn scvtf_2d(&mut self, vd: u32, vn: u32) {
+        self.emit(0x4e61_d800 | (vn << 5) | vd);
+    }
+    fn fcvtzs_4s(&mut self, vd: u32, vn: u32) {
+        self.emit(0x4ea1_b800 | (vn << 5) | vd);
+    }
+    fn fcvtl_2d(&mut self, vd: u32, vn: u32) {
+        self.emit(0x0e21_7800 | (vn << 5) | vd);
+    }
+    fn fcvtn_2s(&mut self, vd: u32, vn: u32) {
+        // Upper 64 bits of vd are zeroed by hardware.
+        self.emit(0x0e21_6800 | (vn << 5) | vd);
+    }
+    fn sxtl_2d_2s(&mut self, vd: u32, vn: u32) {
+        // SSHLL Vd.2D, Vn.2S, #0
+        self.emit(0x0f20_a400 | (vn << 5) | vd);
+    }
+    fn dup_4s(&mut self, vd: u32, rn: u32) {
+        self.emit(0x4e04_0c00 | (rn << 5) | vd);
+    }
+    fn add_v(&mut self, size: u32, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4e20_8400 | (size << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn sub_v(&mut self, size: u32, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x6e20_8400 | (size << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn cmeq_v(&mut self, size: u32, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x6e20_8c00 | (size << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn zip1_v(&mut self, size: u32, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4e00_3800 | (size << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn zip2_v(&mut self, size: u32, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4e00_7800 | (size << 22) | (vm << 16) | (vn << 5) | vd);
+    }
+    fn ext_16b(&mut self, vd: u32, vn: u32, vm: u32, imm4: u32) {
+        debug_assert!(imm4 < 16);
+        self.emit(0x6e00_0000 | (vm << 16) | (imm4 << 11) | (vn << 5) | vd);
+    }
+    fn ins_s(&mut self, vd: u32, dst_idx: u32, vn: u32, src_idx: u32) {
+        let imm5 = (dst_idx << 3) | 0b00100;
+        let imm4 = src_idx << 2;
+        self.emit(0x6e00_0400 | (imm5 << 16) | (imm4 << 11) | (vn << 5) | vd);
+    }
+    fn ins_d(&mut self, vd: u32, dst_idx: u32, vn: u32, src_idx: u32) {
+        let imm5 = (dst_idx << 4) | 0b01000;
+        let imm4 = src_idx << 3;
+        self.emit(0x6e00_0400 | (imm5 << 16) | (imm4 << 11) | (vn << 5) | vd);
+    }
+    fn shl_4s(&mut self, vd: u32, vn: u32, sh: u32) {
+        debug_assert!(sh < 32);
+        self.emit(0x4f00_5400 | ((32 + sh) << 16) | (vn << 5) | vd);
+    }
+    fn ushr_4s(&mut self, vd: u32, vn: u32, sh: u32) {
+        debug_assert!((1..32).contains(&sh));
+        self.emit(0x6f00_0400 | ((64 - sh) << 16) | (vn << 5) | vd);
+    }
+    fn sshr_4s(&mut self, vd: u32, vn: u32, sh: u32) {
+        debug_assert!((1..=32).contains(&sh));
+        let eff = sh.min(31);
+        self.emit(0x4f00_0400 | ((64 - eff) << 16) | (vn << 5) | vd);
+    }
+    fn shl_2d(&mut self, vd: u32, vn: u32, sh: u32) {
+        debug_assert!(sh < 64);
+        self.emit(0x4f00_5400 | ((64 + sh) << 16) | (vn << 5) | vd);
+    }
+    fn ushr_2d(&mut self, vd: u32, vn: u32, sh: u32) {
+        debug_assert!((1..64).contains(&sh));
+        self.emit(0x6f00_0400 | ((128 - sh) << 16) | (vn << 5) | vd);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -591,7 +698,7 @@ fn flag_effects(i: &Instruction) -> (u8, u8) {
         }
         M::Ucomiss | M::Ucomisd | M::Comiss | M::Comisd => (0, F_ALL),
         M::Rol | M::Ror => (F_ALL, F_ALL), // count==0 preserves flags
-        M::Bt => (0, F_CF),
+        M::Bt | M::Bts | M::Btr | M::Btc => (0, F_CF),
         M::Bsf | M::Bsr | M::Tzcnt | M::Lzcnt | M::Popcnt => (0, F_ALL),
         M::Cmpxchg | M::Xadd => (0, F_ALL),
         M::Mul => (0, F_ALL),
@@ -625,20 +732,51 @@ fn flag_effects(i: &Instruction) -> (u8, u8) {
         | M::Movups
         | M::Movdqa
         | M::Movdqu
+        | M::Movlhps
+        | M::Movhlps
         | M::Addss
         | M::Addsd
+        | M::Addps
+        | M::Addpd
         | M::Subss
         | M::Subsd
+        | M::Subps
+        | M::Subpd
         | M::Mulss
         | M::Mulsd
+        | M::Mulps
+        | M::Mulpd
         | M::Divss
         | M::Divsd
+        | M::Divps
+        | M::Divpd
         | M::Sqrtss
         | M::Sqrtsd
+        | M::Sqrtps
+        | M::Sqrtpd
         | M::Minss
         | M::Maxss
         | M::Minsd
         | M::Maxsd
+        | M::Minps
+        | M::Maxps
+        | M::Minpd
+        | M::Maxpd
+        | M::Shufps
+        | M::Shufpd
+        | M::Pshufd
+        | M::Unpcklps
+        | M::Unpckhps
+        | M::Unpcklpd
+        | M::Unpckhpd
+        | M::Punpcklbw
+        | M::Punpcklwd
+        | M::Punpckldq
+        | M::Punpcklqdq
+        | M::Punpckhbw
+        | M::Punpckhwd
+        | M::Punpckhdq
+        | M::Punpckhqdq
         | M::Xorps
         | M::Xorpd
         | M::Orps
@@ -651,10 +789,34 @@ fn flag_effects(i: &Instruction) -> (u8, u8) {
         | M::Por
         | M::Pand
         | M::Pandn
+        | M::Paddb
+        | M::Paddw
+        | M::Paddd
+        | M::Paddq
+        | M::Psubb
+        | M::Psubw
+        | M::Psubd
+        | M::Psubq
+        | M::Pcmpeqb
+        | M::Pcmpeqw
+        | M::Pcmpeqd
+        | M::Psrldq
+        | M::Pslldq
+        | M::Pslld
+        | M::Psrld
+        | M::Psrad
+        | M::Psllq
+        | M::Psrlq
+        | M::Pmovmskb
         | M::Cvtsi2ss
         | M::Cvtsi2sd
         | M::Cvttss2si
         | M::Cvttsd2si
+        | M::Cvtdq2ps
+        | M::Cvttps2dq
+        | M::Cvtps2pd
+        | M::Cvtpd2ps
+        | M::Cvtdq2pd
         | M::Cvtss2sd
         | M::Cvtsd2ss => (0, 0),
         _ => (F_ALL, 0),
@@ -734,7 +896,35 @@ fn is_supported(i: &Instruction) -> bool {
     if i.segment_prefix() == R::FS {
         return false;
     }
-    if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
+    if i.has_rep_prefix() || i.has_repne_prefix() {
+        return false;
+    }
+    // ProsceniaWIRE executes guest threads cooperatively on a single host thread,
+    // so valid LOCK-prefixed memory RMW ops match `Cpu64::execute_decoded` exactly.
+    if i.has_lock_prefix()
+        && (i.op_count() == 0
+            || i.op_kind(0) != OpKind::Memory
+            || !matches!(
+                m,
+                M::Xchg
+                    | M::Cmpxchg
+                    | M::Xadd
+                    | M::Bts
+                    | M::Btr
+                    | M::Btc
+                    | M::Add
+                    | M::Adc
+                    | M::Sub
+                    | M::Sbb
+                    | M::And
+                    | M::Or
+                    | M::Xor
+                    | M::Inc
+                    | M::Dec
+                    | M::Neg
+                    | M::Not
+            ))
+    {
         return false;
     }
     // Skip exotic high-byte operands for simplicity (handled cleanly by interpreter).
@@ -831,9 +1021,9 @@ fn is_supported(i: &Instruction) -> bool {
                 && matches!(op_bits(i, 0), Some(32 | 64))
                 && (is_imm(i, 1) || (i.op_kind(1) == OpKind::Register && i.op1_register() == R::CL))
         }
-        M::Bt => {
+        M::Bt | M::Bts | M::Btr | M::Btc => {
             i.op_count() == 2
-                && is_gp_reg(i, 0)
+                && (is_gp_reg(i, 0) || i.op_kind(0) == OpKind::Memory)
                 && matches!(op_bits(i, 0), Some(16 | 32 | 64))
                 && (is_gp_reg(i, 1) || is_imm(i, 1))
         }
@@ -897,18 +1087,44 @@ fn is_supported(i: &Instruction) -> bool {
         }
         M::Addss
         | M::Addsd
+        | M::Addps
+        | M::Addpd
         | M::Subss
         | M::Subsd
+        | M::Subps
+        | M::Subpd
         | M::Mulss
         | M::Mulsd
+        | M::Mulps
+        | M::Mulpd
         | M::Divss
         | M::Divsd
+        | M::Divps
+        | M::Divpd
         | M::Sqrtss
         | M::Sqrtsd
+        | M::Sqrtps
+        | M::Sqrtpd
         | M::Minss
         | M::Maxss
         | M::Minsd
         | M::Maxsd
+        | M::Minps
+        | M::Maxps
+        | M::Minpd
+        | M::Maxpd
+        | M::Unpcklps
+        | M::Unpckhps
+        | M::Unpcklpd
+        | M::Unpckhpd
+        | M::Punpcklbw
+        | M::Punpcklwd
+        | M::Punpckldq
+        | M::Punpcklqdq
+        | M::Punpckhbw
+        | M::Punpckhwd
+        | M::Punpckhdq
+        | M::Punpckhqdq
         | M::Xorps
         | M::Xorpd
         | M::Orps
@@ -921,6 +1137,22 @@ fn is_supported(i: &Instruction) -> bool {
         | M::Por
         | M::Pand
         | M::Pandn
+        | M::Paddb
+        | M::Paddw
+        | M::Paddd
+        | M::Paddq
+        | M::Psubb
+        | M::Psubw
+        | M::Psubd
+        | M::Psubq
+        | M::Pcmpeqb
+        | M::Pcmpeqw
+        | M::Pcmpeqd
+        | M::Cvtdq2ps
+        | M::Cvttps2dq
+        | M::Cvtps2pd
+        | M::Cvtpd2ps
+        | M::Cvtdq2pd
         | M::Cvtss2sd
         | M::Cvtsd2ss
         | M::Ucomiss
@@ -928,6 +1160,22 @@ fn is_supported(i: &Instruction) -> bool {
         | M::Comiss
         | M::Comisd => {
             i.op_count() == 2 && is_xmm(i, 0) && (is_xmm(i, 1) || i.op_kind(1) == OpKind::Memory)
+        }
+        M::Movlhps | M::Movhlps => i.op_count() == 2 && is_xmm(i, 0) && is_xmm(i, 1),
+        M::Shufps | M::Shufpd | M::Pshufd => {
+            i.op_count() == 3
+                && is_xmm(i, 0)
+                && (is_xmm(i, 1) || i.op_kind(1) == OpKind::Memory)
+                && is_imm(i, 2)
+        }
+        M::Psrldq | M::Pslldq | M::Pslld | M::Psrld | M::Psrad | M::Psllq | M::Psrlq => {
+            i.op_count() == 2 && is_xmm(i, 0) && is_imm(i, 1)
+        }
+        M::Pmovmskb => {
+            i.op_count() == 2
+                && is_gp_reg(i, 0)
+                && is_xmm(i, 1)
+                && matches!(op_bits(i, 0), Some(32 | 64))
         }
         M::Cvttss2si | M::Cvttsd2si => {
             i.op_count() == 2
@@ -1226,6 +1474,9 @@ fn insn_writes_memory(i: &Instruction) -> bool {
     }
     if matches!(m, M::Cmp | M::Test | M::Bt | M::Lea | M::Ret) {
         return false;
+    }
+    if matches!(m, M::Bts | M::Btr | M::Btc) {
+        return i.op_count() > 0 && i.op_kind(0) == OpKind::Memory;
     }
     if matches!(m, M::Xchg) && i.op_kind(1) == OpKind::Memory {
         return true;
@@ -2271,23 +2522,84 @@ fn emit_insn(
             }
             return false;
         }
-        M::Bt => {
-            let dri = reg_info(insn.op0_register()).unwrap();
-            let bits = dri.bits;
+        M::Bt | M::Bts | M::Btr | M::Btc => {
+            let bits = op_bits(insn, 0).unwrap();
             let sf = if bits == 64 { 1 } else { 0 };
             let mask_bits = match bits {
                 64 => 6,
                 32 => 5,
                 _ => 4,
             };
-            load_gpr(a, 0, dri);
-            if insn.op_kind(1) == OpKind::Register {
-                load_gpr(a, 1, reg_info(insn.op1_register()).unwrap());
+            let is_mem = insn.op_kind(0) == OpKind::Memory;
+            if is_mem {
+                // Compute effective word address (with signed word offset when op1 is register).
+                emit_calc_addr(a, insn, 0, T2, true);
+                if insn.op_kind(1) == OpKind::Register {
+                    load_gpr(a, 1, reg_info(insn.op1_register()).unwrap());
+                    match bits {
+                        16 => a.sbfx(1, T2, 1, 0, 16),
+                        32 => a.sbfx(1, T2, 1, 0, 32),
+                        _ => a.mov_reg(1, T2, 1),
+                    }
+                    // signed.div_euclid(bits) * (bits / 8) == (signed >> k) << (k - 3)
+                    a.asr_imm(1, T2, T2, mask_bits);
+                    a.lsl_imm(1, T2, T2, mask_bits - 3);
+                    a.add_reg(1, 0, 0, T2);
+                } else {
+                    a.mov_imm64(1, read_imm(insn, 1));
+                }
+                // Preserve (eff_addr, bit_idx) on host stack across slow-path memory read/write.
+                a.sub_imm(1, X_SP, X_SP, 16);
+                a.stp_off(0, 1, 0);
+                emit_mem_read(a, 0, (bits / 8) as u32, 0, ip, idx, fault_patches);
+                a.ldr_uoff(3, 1, X_SP, 8);
+                a.and_imm_mask(0, 1, 1, mask_bits);
+                a.mov_imm64(2, 1);
+                a.lsl_reg(sf, 2, 2, 1); // mask = 1 << bit
+                // Compute bit_val into T4 before write (save X0/X1/X2 on stack if writing).
+                if m != M::Bt {
+                    match m {
+                        M::Bts => a.orr_reg(sf, 3, 0, 2),
+                        M::Btr => {
+                            a.mvn_reg(sf, T3, 2);
+                            a.and_reg(sf, 3, 0, T3);
+                        }
+                        M::Btc => a.eor_reg(sf, 3, 0, 2),
+                        _ => unreachable!(),
+                    }
+                    // Save old_val (X0) & bit_idx (X1) while writing new_val (X3 -> X0).
+                    a.ldr_uoff(3, T2, X_SP, 0); // eff_addr
+                    a.stp_off(0, 1, 0);
+                    a.mov_reg(1, 0, 3);
+                    emit_mem_write(a, T2, (bits / 8) as u32, 0, ip, idx, fault_patches);
+                    a.ldp_off(0, 1, 0);
+                }
+                a.add_imm(1, X_SP, X_SP, 16);
             } else {
-                a.mov_imm64(1, read_imm(insn, 1));
+                let dri = reg_info(insn.op0_register()).unwrap();
+                load_gpr(a, 0, dri);
+                if insn.op_kind(1) == OpKind::Register {
+                    load_gpr(a, 1, reg_info(insn.op1_register()).unwrap());
+                } else {
+                    a.mov_imm64(1, read_imm(insn, 1));
+                }
+                a.and_imm_mask(0, 1, 1, mask_bits);
+                if m != M::Bt {
+                    a.mov_imm64(2, 1);
+                    a.lsl_reg(sf, 2, 2, 1);
+                    match m {
+                        M::Bts => a.orr_reg(sf, 3, 0, 2),
+                        M::Btr => {
+                            a.mvn_reg(sf, T3, 2);
+                            a.and_reg(sf, 3, 0, T3);
+                        }
+                        M::Btc => a.eor_reg(sf, 3, 0, 2),
+                        _ => unreachable!(),
+                    }
+                    store_gpr(a, 3, dri, T2);
+                }
             }
             if want_flags != 0 {
-                a.and_imm_mask(0, 1, 1, mask_bits);
                 a.lsr_reg(sf, T3, 0, 1);
                 a.and_imm_mask(0, T3, T3, 1);
                 a.ldr_uoff(0, T5, X_STATE, OFF_FLAGS);
@@ -2759,6 +3071,367 @@ fn emit_insn(
                 _ => unreachable!(),
             }
             a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Addps
+        | M::Subps
+        | M::Mulps
+        | M::Divps
+        | M::Minps
+        | M::Maxps
+        | M::Addpd
+        | M::Subpd
+        | M::Mulpd
+        | M::Divpd
+        | M::Minpd
+        | M::Maxpd => {
+            let is_f64 = matches!(
+                m,
+                M::Addpd | M::Subpd | M::Mulpd | M::Divpd | M::Minpd | M::Maxpd
+            );
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            match m {
+                M::Addps | M::Addpd => a.fadd_v(is_f64, 0, 0, 1),
+                M::Subps | M::Subpd => a.fsub_v(is_f64, 0, 0, 1),
+                M::Mulps | M::Mulpd => a.fmul_v(is_f64, 0, 0, 1),
+                M::Divps | M::Divpd => a.fdiv_v(is_f64, 0, 0, 1),
+                M::Minps | M::Minpd => {
+                    // Exact x86: (dst < src) ? dst : src -> mask = (src > dst)
+                    a.fcmgt_v(is_f64, 2, 1, 0);
+                    a.bsl_16b(2, 0, 1);
+                    a.orr_16b(0, 2, 2);
+                }
+                M::Maxps | M::Maxpd => {
+                    // Exact x86: (dst > src) ? dst : src -> mask = (dst > src)
+                    a.fcmgt_v(is_f64, 2, 0, 1);
+                    a.bsl_16b(2, 0, 1);
+                    a.orr_16b(0, 2, 2);
+                }
+                _ => unreachable!(),
+            }
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Sqrtps | M::Sqrtpd => {
+            let is_f64 = m == M::Sqrtpd;
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.fsqrt_v(is_f64, 0, 1);
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Shufps => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            let imm = insn.immediate8() as u32;
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            a.ins_s(2, 0, 0, imm & 3);
+            a.ins_s(2, 1, 0, (imm >> 2) & 3);
+            a.ins_s(2, 2, 1, (imm >> 4) & 3);
+            a.ins_s(2, 3, 1, (imm >> 6) & 3);
+            a.str_q_uoff(2, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Shufpd => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            let imm = insn.immediate8() as u32;
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            a.ins_d(2, 0, 0, imm & 1);
+            a.ins_d(2, 1, 1, (imm >> 1) & 1);
+            a.str_q_uoff(2, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Pshufd => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            let imm = insn.immediate8() as u32;
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.ins_s(2, 0, 1, imm & 3);
+            a.ins_s(2, 1, 1, (imm >> 2) & 3);
+            a.ins_s(2, 2, 1, (imm >> 4) & 3);
+            a.ins_s(2, 3, 1, (imm >> 6) & 3);
+            a.str_q_uoff(2, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Unpcklps
+        | M::Unpckhps
+        | M::Unpcklpd
+        | M::Unpckhpd
+        | M::Punpcklbw
+        | M::Punpcklwd
+        | M::Punpckldq
+        | M::Punpcklqdq
+        | M::Punpckhbw
+        | M::Punpckhwd
+        | M::Punpckhdq
+        | M::Punpckhqdq => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            match m {
+                M::Punpcklbw => a.zip1_v(0, 0, 0, 1),
+                M::Punpckhbw => a.zip2_v(0, 0, 0, 1),
+                M::Punpcklwd => a.zip1_v(1, 0, 0, 1),
+                M::Punpckhwd => a.zip2_v(1, 0, 0, 1),
+                M::Unpcklps | M::Punpckldq => a.zip1_v(2, 0, 0, 1),
+                M::Unpckhps | M::Punpckhdq => a.zip2_v(2, 0, 0, 1),
+                M::Unpcklpd | M::Punpcklqdq => a.zip1_v(3, 0, 0, 1),
+                M::Unpckhpd | M::Punpckhqdq => a.zip2_v(3, 0, 0, 1),
+                _ => unreachable!(),
+            }
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Movlhps | M::Movhlps => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            let s = xmm_idx(insn.op1_register()).unwrap();
+            a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            if m == M::Movlhps {
+                a.ins_d(0, 1, 1, 0);
+            } else {
+                a.ins_d(0, 0, 1, 1);
+            }
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Cvtdq2ps => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.scvtf_4s(0, 1);
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Cvttps2dq => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            // Branchless exact x86 indefinite integer (0x8000_0000) for NaN / out-of-range lanes.
+            a.mov_imm32(T2, (-2147483648.0f32).to_bits());
+            a.dup_4s(2, T2);
+            a.mov_imm32(T2, (2147483648.0f32).to_bits());
+            a.dup_4s(3, T2);
+            a.fcmge_4s(4, 1, 2); // lane >= -2^31 (false on NaN)
+            a.fcmgt_v(false, 5, 3, 1); // 2^31 > lane (false on NaN)
+            a.and_16b(4, 4, 5);
+            a.fcvtzs_4s(0, 1);
+            a.mov_imm32(T2, 0x8000_0000);
+            a.dup_4s(2, T2);
+            a.bsl_16b(4, 0, 2);
+            a.str_q_uoff(4, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Cvtps2pd => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read(a, T2, 8, 0, ip, idx, fault_patches);
+                a.fmov_x_to_d(1, 0);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_d_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.fcvtl_2d(0, 1);
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Cvtpd2ps => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.fcvtn_2s(0, 1); // zeroes upper 64 bits
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Cvtdq2pd => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read(a, T2, 8, 0, ip, idx, fault_patches);
+                a.fmov_x_to_d(1, 0);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_d_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.sxtl_2d_2s(0, 1);
+            a.scvtf_2d(0, 0);
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Paddb
+        | M::Paddw
+        | M::Paddd
+        | M::Paddq
+        | M::Psubb
+        | M::Psubw
+        | M::Psubd
+        | M::Psubq
+        | M::Pcmpeqb
+        | M::Pcmpeqw
+        | M::Pcmpeqd => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            if insn.op_kind(1) == OpKind::Memory {
+                emit_calc_addr(a, insn, T2, T3, true);
+                emit_mem_read128(a, T2, 1, ip, idx, fault_patches);
+            } else {
+                let s = xmm_idx(insn.op1_register()).unwrap();
+                a.ldr_q_uoff(1, X_STATE, OFF_XMMS + (s as u32) * 16);
+            }
+            a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            match m {
+                M::Paddb => a.add_v(0, 0, 0, 1),
+                M::Paddw => a.add_v(1, 0, 0, 1),
+                M::Paddd => a.add_v(2, 0, 0, 1),
+                M::Paddq => a.add_v(3, 0, 0, 1),
+                M::Psubb => a.sub_v(0, 0, 0, 1),
+                M::Psubw => a.sub_v(1, 0, 0, 1),
+                M::Psubd => a.sub_v(2, 0, 0, 1),
+                M::Psubq => a.sub_v(3, 0, 0, 1),
+                M::Pcmpeqb => a.cmeq_v(0, 0, 0, 1),
+                M::Pcmpeqw => a.cmeq_v(1, 0, 0, 1),
+                M::Pcmpeqd => a.cmeq_v(2, 0, 0, 1),
+                _ => unreachable!(),
+            }
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Psrldq | M::Pslldq => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            let imm = read_imm(insn, 1) as u32;
+            if imm >= 16 {
+                a.movi_zero_16b(0);
+            } else if imm == 0 {
+                return false;
+            } else {
+                a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+                a.movi_zero_16b(1);
+                if m == M::Psrldq {
+                    a.ext_16b(0, 0, 1, imm);
+                } else {
+                    a.ext_16b(0, 1, 0, 16 - imm);
+                }
+            }
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Pslld | M::Psrld | M::Psrad | M::Psllq | M::Psrlq => {
+            let d = xmm_idx(insn.op0_register()).unwrap();
+            let imm = read_imm(insn, 1) as u32;
+            if imm == 0 {
+                return false;
+            }
+            a.ldr_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            match m {
+                M::Pslld => {
+                    if imm >= 32 {
+                        a.movi_zero_16b(0);
+                    } else {
+                        a.shl_4s(0, 0, imm);
+                    }
+                }
+                M::Psrld => {
+                    if imm >= 32 {
+                        a.movi_zero_16b(0);
+                    } else {
+                        a.ushr_4s(0, 0, imm);
+                    }
+                }
+                M::Psrad => {
+                    a.sshr_4s(0, 0, imm.min(31));
+                }
+                M::Psllq => {
+                    if imm >= 64 {
+                        a.movi_zero_16b(0);
+                    } else {
+                        a.shl_2d(0, 0, imm);
+                    }
+                }
+                M::Psrlq => {
+                    if imm >= 64 {
+                        a.movi_zero_16b(0);
+                    } else {
+                        a.ushr_2d(0, 0, imm);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            a.str_q_uoff(0, X_STATE, OFF_XMMS + (d as u32) * 16);
+            return false;
+        }
+        M::Pmovmskb => {
+            let dri = reg_info(insn.op0_register()).unwrap();
+            let s = xmm_idx(insn.op1_register()).unwrap();
+            // Gather MSB of each byte in low/high 64-bit lanes into a 16-bit integer:
+            // (((lane >> 7) & 0x0101010101010101) * 0x0102040810204080) >> 56
+            a.mov_imm64(T2, 0x0101_0101_0101_0101);
+            a.mov_imm64(T3, 0x0102_0408_1020_4080);
+            a.ldr_uoff(3, 0, X_STATE, OFF_XMMS + (s as u32) * 16);
+            a.lsr_imm(1, 0, 0, 7);
+            a.and_reg(1, 0, 0, T2);
+            a.mul_reg(1, 0, 0, T3);
+            a.lsr_imm(1, 0, 0, 56);
+            a.ldr_uoff(3, 1, X_STATE, OFF_XMMS + (s as u32) * 16 + 8);
+            a.lsr_imm(1, 1, 1, 7);
+            a.and_reg(1, 1, 1, T2);
+            a.mul_reg(1, 1, 1, T3);
+            a.lsr_imm(1, 1, 1, 56);
+            a.lsl_imm(0, 1, 1, 8);
+            a.orr_reg(0, 0, 0, 1);
+            store_gpr(a, 0, dri, T2);
             return false;
         }
         M::Sqrtss | M::Sqrtsd => {

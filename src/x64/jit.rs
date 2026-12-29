@@ -519,7 +519,7 @@ impl JitRuntime {
         let hot_threshold = std::env::var("WIRE_JIT_THRESHOLD")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(4);
+            .unwrap_or(16);
         let mut tramp_buf = codebuf::CodeBuffer::with_slab_size(4096);
         let tramp = aarch64::emit_trampoline();
         let enter_fn = tramp_buf.emit_words(&tramp.code_words).ok().map(|base| unsafe {
@@ -1175,5 +1175,116 @@ mod tests {
         assert_eq!(res2, Some(false));
         assert_eq!(cpu.regs[0], 42);
         assert!(jit.stats().blocks_invalidated >= 1);
+    }
+
+    #[test]
+    fn jit_matches_interp_packed_fp_simd() {
+        let code: &[u8] = &[
+            0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+            0x0f, 0x5c, 0xc2, // subps xmm0, xmm2
+            0x0f, 0x59, 0xc3, // mulps xmm0, xmm3
+            0x0f, 0x5e, 0xc2, // divps xmm0, xmm2
+            0x0f, 0x51, 0xe0, // sqrtps xmm4, xmm0
+            0x0f, 0x5d, 0xeb, // minps xmm5, xmm3
+            0x0f, 0x5f, 0xf3, // maxps xmm6, xmm3
+            0x66, 0x0f, 0x58, 0xf9, // addpd xmm7, xmm1
+            0x66, 0x0f, 0x59, 0xfa, // mulpd xmm7, xmm2
+            0x66, 0x0f, 0x5d, 0xfc, // minpd xmm7, xmm4
+            0x66, 0x0f, 0x5f, 0xfd, // maxpd xmm7, xmm5
+        ];
+        let mut xmms = [[0u8; 16]; 16];
+        let put_f32s = |slot: &mut [u8; 16], vals: [f32; 4]| {
+            for (k, v) in vals.iter().enumerate() {
+                slot[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_f64s = |slot: &mut [u8; 16], vals: [f64; 2]| {
+            slot[0..8].copy_from_slice(&vals[0].to_le_bytes());
+            slot[8..16].copy_from_slice(&vals[1].to_le_bytes());
+        };
+        put_f32s(&mut xmms[0], [1.0, 4.0, 9.0, 16.0]);
+        put_f32s(&mut xmms[1], [3.0, 2.0, 1.0, 4.0]);
+        put_f32s(&mut xmms[2], [2.0, 2.0, 2.0, 2.0]);
+        put_f32s(&mut xmms[3], [2.5, -0.0, f32::NAN, 5.0]);
+        put_f32s(&mut xmms[5], [1.0, 0.0, 3.0, 7.0]);
+        put_f32s(&mut xmms[6], [1.0, 0.0, 3.0, 7.0]);
+        put_f64s(&mut xmms[7], [3.25, -0.0]);
+        put_f64s(&mut xmms[4], [f64::NAN, 0.0]);
+        run_diff(code, [0u64; 16], xmms, 0x202);
+    }
+
+    #[test]
+    fn jit_matches_interp_shuffles_unpacks_converts_and_int_simd() {
+        let code: &[u8] = &[
+            0x0f, 0xc6, 0xc1, 0xb1, // shufps xmm0, xmm1, 0xb1
+            0x66, 0x0f, 0xc6, 0xd3, 0x02, // shufpd xmm2, xmm3, 0x02
+            0x66, 0x0f, 0x70, 0xe1, 0x1b, // pshufd xmm4, xmm1, 0x1b
+            0x0f, 0x14, 0xc1, // unpcklps xmm0, xmm1
+            0x0f, 0x15, 0xd3, // unpckhps xmm2, xmm3
+            0x66, 0x0f, 0x14, 0xe1, // unpcklpd xmm4, xmm1
+            0x66, 0x0f, 0x60, 0xe9, // punpcklbw xmm5, xmm1
+            0x66, 0x0f, 0x69, 0xf2, // punpckhwd xmm6, xmm2
+            0x0f, 0x16, 0xc5, // movlhps xmm0, xmm5
+            0x0f, 0x12, 0xd6, // movhlps xmm2, xmm6
+            0x0f, 0x5b, 0xfb, // cvtdq2ps xmm7, xmm3
+            0xf3, 0x0f, 0x5b, 0xc7, // cvttps2dq xmm0, xmm7
+            0x0f, 0x5a, 0xcf, // cvtps2pd xmm1, xmm7
+            0x66, 0x0f, 0x5a, 0xd1, // cvtpd2ps xmm2, xmm1
+            0xf3, 0x0f, 0xe6, 0xd8, // cvtdq2pd xmm3, xmm0
+            0x66, 0x0f, 0x73, 0xd8, 0x03, // psrldq xmm0, 3
+            0x66, 0x0f, 0x73, 0xf8, 0x05, // pslldq xmm0, 5
+            0x66, 0x0f, 0x72, 0xf4, 0x04, // pslld xmm4, 4
+            0x66, 0x0f, 0x72, 0xd4, 0x02, // psrld xmm4, 2
+            0x66, 0x0f, 0x72, 0xe4, 0x03, // psrad xmm4, 3
+            0x66, 0x0f, 0xfe, 0xc4, // paddd xmm0, xmm4
+            0x66, 0x0f, 0xfa, 0xc5, // psubd xmm0, xmm5
+            0x66, 0x0f, 0x74, 0xc6, // pcmpeqb xmm0, xmm6
+            0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
+        ];
+        let mut xmms = [[0u8; 16]; 16];
+        xmms[0] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        xmms[1] = [
+            0x80, 0x01, 0xfe, 0x03, 0x7f, 0x81, 0x00, 0xff, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+            0x70, 0x90,
+        ];
+        xmms[2] = [0xaa; 16];
+        xmms[3] = [
+            0x00, 0x00, 0x80, 0xbf, 0xff, 0xff, 0xff, 0x7f, 0x01, 0x00, 0x00, 0x80, 0x00, 0x00,
+            0x40, 0x41,
+        ];
+        xmms[5] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 9, 10, 11, 12, 13, 14, 15, 16];
+        xmms[6] = xmms[5];
+        xmms[7][0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        xmms[7][4..8].copy_from_slice(&(-3.7f32).to_le_bytes());
+        xmms[7][8..12].copy_from_slice(&(2147483648.0f32).to_le_bytes());
+        xmms[7][12..16].copy_from_slice(&(42.25f32).to_le_bytes());
+        run_diff(code, [0u64; 16], xmms, 0x202);
+    }
+
+    #[test]
+    fn jit_matches_interp_bt_bts_btr_btc_and_lock_ops() {
+        let data_addr = 0x30_0040u64;
+        // Initialize [data_addr] = 0x0f0f, [data_addr - 8] = 0x1234, test reg & signed mem offsets + LOCK ops.
+        let code: &[u8] = &[
+            0x48, 0xc7, 0x07, 0x0f, 0x0f, 0x00, 0x00, // mov qword [rdi], 0x0f0f
+            0x48, 0xc7, 0x47, 0xf8, 0x34, 0x12, 0x00, 0x00, // mov qword [rdi-8], 0x1234
+            0x48, 0x0f, 0xab, 0xc3, // bts rbx, rax
+            0x48, 0x0f, 0xb3, 0xc3, // btr rbx, rax
+            0x48, 0x0f, 0xbb, 0xc3, // btc rbx, rax
+            0xf0, 0x48, 0x0f, 0xab, 0x0f, // lock bts [rdi], rcx (negative offset!)
+            0xf0, 0x48, 0x0f, 0xb3, 0x17, // lock btr [rdi], rdx
+            0xf0, 0x48, 0x0f, 0xbb, 0x37, // lock btc [rdi], rsi
+            0xf0, 0x48, 0x0f, 0xb1, 0x07, // lock cmpxchg [rdi], rax
+            0xf0, 0x48, 0x0f, 0xc1, 0x17, // lock xadd [rdi], rdx
+            0xf0, 0x48, 0x83, 0x0c, 0x24, 0x00, // lock or qword [rsp], 0
+        ];
+        let mut regs = [0u64; 16];
+        regs[0] = 5;
+        regs[1] = (-62i64) as u64; // hits [rdi - 8], bit 2
+        regs[2] = 1;
+        regs[3] = 0x10;
+        regs[6] = 3;
+        regs[7] = data_addr;
+        run_diff(code, regs, [[0; 16]; 16], 0x202);
     }
 }
