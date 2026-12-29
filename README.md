@@ -65,21 +65,6 @@ Exported symbols:
 - `wire_dllhost_register_callback`
 - `wire_dllhost_unregister_callback`
 
-## Performance Snapshot (AArch64 JIT vs Interpreter)
-
-Measured on macOS ARM64 with equal-work 400-frame `manosaba` `--perf-phases` runs (`api calls`: `6,590,184` vs `6,578,867`, ±0.17%; commit `d88bf98`). Because 60 FPS VSync caps wall-time p50 at `16.67 ms`, compare CPU/script phase timings rather than wall time:
-
-| Metric | Interpreter (`--no-jit`) | AArch64 JIT (`--jit`) | Speedup |
-| --- | ---: | ---: | ---: |
-| `boot_splash` `script_max` | `4,519.83 ms` | `1,727.52 ms` | **2.62x** |
-| `boot_splash` `cpu_mean` | `26.69 ms/f` | `12.43 ms/f` | **2.15x** |
-| `boot_splash` `script_p50` | `1.23 ms` | `1.15 ms` | 1.07x |
-| `loading` `script_max` | `6,785.73 ms` | `2,735.56 ms` | **2.48x** |
-| `loading` `cpu_mean` | `59.17 ms/f` | `31.89 ms/f` | **1.86x** |
-| Total 400f CPU (`cpu_mean × 400`) | `17,172 ms` | `8,864 ms` | **1.94x** |
-
-JIT stats on the same run: `blocks=68,098`, `inv=0`, `links=54,909`, `chained=206,960,622`, `calls=14,209,145`, `fail=356` (`200` `INVALID`), `faults=0`.
-
 ## Verification
 
 ```sh
