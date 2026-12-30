@@ -1,6 +1,6 @@
 # ProsceniaWIRE
 
-Headless AMD64 (x86-64) PE32+ execution engine and Win64 DLL host extracted from [wire](https://github.com/Alphaly2K/wire) for [Proscenia](https://github.com/Alphaly2K/proscenia)'s `il2cpp-wire` scripting backend and Win64 P/Invoke DLL hosting.
+Headless AMD64 (x86-64) PE32+ execution engine and Win64 DLL host extracted from [wire](https://github.com/Alphaly2K/wire) for [Proscenia](https://github.com/Alphaly2K/ProjectProscenia)'s `il2cpp-wire` scripting backend and Win64 P/Invoke DLL hosting.
 
 - **License:** `LGPL-2.1-only` (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)).
 - **Dual execution modes:**
