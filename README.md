@@ -5,7 +5,7 @@ Headless AMD64 (x86-64) PE32+ execution engine and Win64 DLL host extracted from
 - **License:** `LGPL-2.1-only` (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)).
 - **Dual execution modes:**
   - **Zero-JIT Interpreter:** Always available and strictly enforced on No-JIT targets (e.g., iOS — never allocates `RWX`, `MAP_JIT`, or `mprotect(PROT_EXEC)`).
-  - **Optional AArch64 Dynarec JIT** (`src/x64/jit.rs`, `src/x64/jit/aarch64.rs`): Available on W^X-capable ARM64 hosts (macOS via `MAP_JIT` + `pthread_jit_write_protect_np`, Linux/Android via W^X mappings). Disabled on iOS at compile time.
+  - **Optional AArch64 Dynarec JIT** (`src/x64/jit.rs`, `src/x64/jit/aarch64.rs`): Available on W+X-capable ARM64 hosts (macOS via `MAP_JIT` + `pthread_jit_write_protect_np`, Linux/Android via W^X mappings). Disabled on iOS at compile time.
 - **Headless & portable:** Pure Rust with no AppKit, Metal, Vulkan/MoltenVK, AudioToolbox, CoreText, or Unicorn dependencies (links only system `libSystem`/`libc` and `libiconv`).
 
 ## Workspace Structure
