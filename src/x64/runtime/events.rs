@@ -1,6 +1,8 @@
-//! Waitable event/semaphore objects with shared names and per-handle access.
+//! Waitable event/semaphore objects with shared names, per-handle access,
+//! and host `Condvar` wakeup notifications for 1:1 OS vCPU threads.
 use std::{
     collections::BTreeMap,
+    sync::{Arc, Condvar},
     time::{Duration, Instant},
 };
 const FULL_ACCESS: u32 = 0x1f0003;
@@ -74,6 +76,7 @@ pub(super) struct Events {
     next: u64,
     objects: BTreeMap<u64, Object>,
     handles: BTreeMap<u64, (u64, u32)>,
+    notifier: Arc<Condvar>,
 }
 impl Default for Events {
     fn default() -> Self {
@@ -81,10 +84,20 @@ impl Default for Events {
             next: 0x200,
             objects: BTreeMap::new(),
             handles: BTreeMap::new(),
+            notifier: Arc::new(Condvar::new()),
         }
     }
 }
 impl Events {
+    /// Attach the shared process sync `Condvar` so `SetEvent`, `ReleaseSemaphore`, and
+    /// `SetWaitableTimer` immediately wake any blocked 1:1 OS vCPU waiters.
+    pub(super) fn set_notifier(&mut self, notifier: Arc<Condvar>) {
+        self.notifier = notifier;
+    }
+    #[inline]
+    pub(super) fn notify_waiters(&self) {
+        self.notifier.notify_all();
+    }
     fn handle(&mut self, object: u64, access: u32) -> Result<u64, u32> {
         if self.handles.len() >= 1024 || self.next >= 0x10000 {
             return Err(8);
@@ -266,6 +279,7 @@ impl Events {
             *due = None;
             *p = Duration::ZERO;
         }
+        self.notify_waiters();
         Ok(())
     }
     pub fn next_timer(&self) -> Option<Instant> {
@@ -300,6 +314,7 @@ impl Events {
             unreachable!("release must be validated before mutation")
         };
         *count += increment;
+        self.notify_waiters();
     }
     pub fn change(&mut self, handle: u64, signaled: bool) -> Result<u64, u32> {
         let &(object, access) = self.handles.get(&handle).ok_or(6u32)?;
@@ -313,6 +328,9 @@ impl Events {
             return Err(6);
         };
         *state = signaled;
+        if signaled {
+            self.notify_waiters();
+        }
         Ok(1)
     }
     pub fn flags(&self, handle: u64) -> Option<u32> {

@@ -1,4 +1,5 @@
-//! Typed event/semaphore adapters; Events retains object and alias ownership.
+//! Typed event/semaphore adapters; Events retains object/alias ownership and
+//! notifies blocked 1:1 OS vCPU waiters via its shared host `Condvar`.
 use super::{events::Events, threads::Threads, Memory, Runtime64};
 use crate::win32::{catalog::SyncObjectApi, x64::text};
 

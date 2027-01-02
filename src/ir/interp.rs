@@ -2750,15 +2750,24 @@ impl IrInterpreter {
             let allow_hle = !skip_hle_once;
             skip_hle_once = false;
 
-            let ctrl = exec_packed_block_mem_hle(
-                cpu,
-                mem,
-                arena,
-                &mut self.tlb,
-                block,
-                Some(self.shared.hle_stats()),
-                allow_hle,
-            );
+            let ctrl = if !block.packed.is_empty() || !block.ir.ops.is_empty() {
+                let mut env = PackedMemEnv {
+                    mem,
+                    tlb: &mut self.tlb,
+                    hle_stats: Some(self.shared.hle_stats()),
+                    allow_hle,
+                };
+                exec_packed_block_mem_hle(
+                    cpu,
+                    arena.mem_base,
+                    arena.perm_base,
+                    arena.arena_size,
+                    block,
+                    &mut env,
+                )
+            } else {
+                Ok(OpControl::Continue)
+            };
             match ctrl {
                 Ok(OpControl::Continue) => {}
                 Ok(OpControl::HleReturn(ret_pc)) => {
@@ -2932,15 +2941,24 @@ impl IrInterpreter {
             }
 
             let block = unsafe { &*cur_ptr };
-            let ctrl = exec_packed_block_mem_hle(
-                cpu,
-                mem,
-                arena,
-                &mut self.tlb,
-                block,
-                Some(self.shared.hle_stats()),
-                true,
-            );
+            let ctrl = if !block.packed.is_empty() || !block.ir.ops.is_empty() {
+                let mut env = PackedMemEnv {
+                    mem,
+                    tlb: &mut self.tlb,
+                    hle_stats: Some(self.shared.hle_stats()),
+                    allow_hle: true,
+                };
+                exec_packed_block_mem_hle(
+                    cpu,
+                    arena.mem_base,
+                    arena.perm_base,
+                    arena.arena_size,
+                    block,
+                    &mut env,
+                )
+            } else {
+                Ok(OpControl::Continue)
+            };
             match ctrl {
                 Ok(OpControl::Continue) => {}
                 Ok(OpControl::HleReturn(ret_pc)) => {
@@ -3256,18 +3274,25 @@ fn eval_term_mem(
 }
 
 #[inline(always)]
-fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
-    match op.op {
+fn exec_packed_pure(cpu: &mut IrCpuState, op: &PackedOp) {
+    let hdr = op.hdr;
+    let imm = op.imm;
+    let flags = PackedOp::hdr_flags(hdr);
+    let rd = PackedOp::hdr_rd(hdr);
+    let rs1 = PackedOp::hdr_rs1(hdr);
+    let rs2 = PackedOp::hdr_rs2(hdr);
+    let rs3 = PackedOp::hdr_rs3(hdr);
+    match PackedOp::hdr_op(hdr) {
         PK_NOP => {}
         PK_MOV_IMM => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = op.imm;
+            regs[rd] = imm;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_MOV_REG => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3276,50 +3301,50 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_ADD64 => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = regs[op.rs1 as usize].wrapping_add(regs[op.rs2 as usize]);
+            regs[rd] = regs[rs1].wrapping_add(regs[rs2]);
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ADD_IMM64 => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = regs[op.rs1 as usize].wrapping_add(op.imm);
+            regs[rd] = regs[rs1].wrapping_add(imm);
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_SUB64 => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = regs[op.rs1 as usize].wrapping_sub(regs[op.rs2 as usize]);
+            regs[rd] = regs[rs1].wrapping_sub(regs[rs2]);
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_SUB_IMM64 => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = regs[op.rs1 as usize].wrapping_sub(op.imm);
+            regs[rd] = regs[rs1].wrapping_sub(imm);
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_SUBS_IMM64 => {
-            let (res, nzcv) = sub_flags64(cpu.flat_regs()[op.rs1 as usize], op.imm);
+            let (res, nzcv) = sub_flags64(cpu.flat_regs()[rs1], imm);
             cpu.nzcv = nzcv;
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = res;
+            regs[rd] = res;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_XOR64 => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = regs[op.rs1 as usize] ^ regs[op.rs2 as usize];
+            regs[rd] = regs[rs1] ^ regs[rs2];
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_AND64 => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = regs[op.rs1 as usize] & regs[op.rs2 as usize];
+            regs[rd] = regs[rs1] & regs[rs2];
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_OR64 => {
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = regs[op.rs1 as usize] | regs[op.rs2 as usize];
+            regs[rd] = regs[rs1] | regs[rs2];
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ADD => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize].wrapping_add(regs[op.rs2 as usize]);
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1].wrapping_add(regs[rs2]);
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3328,8 +3353,8 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_ADD_IMM => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize].wrapping_add(op.imm);
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1].wrapping_add(imm);
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3338,8 +3363,8 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_SUB => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize].wrapping_sub(regs[op.rs2 as usize]);
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1].wrapping_sub(regs[rs2]);
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3348,8 +3373,8 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_SUB_IMM => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize].wrapping_sub(op.imm);
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1].wrapping_sub(imm);
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3357,53 +3382,53 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ADDS => {
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let (res, nzcv) = {
                 let regs = cpu.flat_regs();
-                add_with_carry(regs[op.rs1 as usize], regs[op.rs2 as usize], 0, is_64)
+                add_with_carry(regs[rs1], regs[rs2], 0, is_64)
             };
             cpu.nzcv = nzcv;
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = res;
+            regs[rd] = res;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ADDS_IMM => {
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let (res, nzcv) = {
                 let regs = cpu.flat_regs();
-                add_with_carry(regs[op.rs1 as usize], op.imm, 0, is_64)
+                add_with_carry(regs[rs1], imm, 0, is_64)
             };
             cpu.nzcv = nzcv;
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = res;
+            regs[rd] = res;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_SUBS => {
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let (res, nzcv) = {
                 let regs = cpu.flat_regs();
-                sub_flags(regs[op.rs1 as usize], regs[op.rs2 as usize], is_64)
+                sub_flags(regs[rs1], regs[rs2], is_64)
             };
             cpu.nzcv = nzcv;
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = res;
+            regs[rd] = res;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_SUBS_IMM => {
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let (res, nzcv) = {
                 let regs = cpu.flat_regs();
-                sub_flags(regs[op.rs1 as usize], op.imm, is_64)
+                sub_flags(regs[rs1], imm, is_64)
             };
             cpu.nzcv = nzcv;
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = res;
+            regs[rd] = res;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_AND => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize] & regs[op.rs2 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1] & regs[rs2];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3412,8 +3437,8 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_AND_IMM => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize] & op.imm;
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1] & imm;
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3421,35 +3446,35 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ANDS => {
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let (res, nzcv) = {
                 let regs = cpu.flat_regs();
-                let raw = regs[op.rs1 as usize] & regs[op.rs2 as usize];
+                let raw = regs[rs1] & regs[rs2];
                 let res = if is_64 { raw } else { raw as u32 as u64 };
                 (res, logic_flags(res, is_64))
             };
             cpu.nzcv = nzcv;
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = res;
+            regs[rd] = res;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ANDS_IMM => {
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let (res, nzcv) = {
                 let regs = cpu.flat_regs();
-                let raw = regs[op.rs1 as usize] & op.imm;
+                let raw = regs[rs1] & imm;
                 let res = if is_64 { raw } else { raw as u32 as u64 };
                 (res, logic_flags(res, is_64))
             };
             cpu.nzcv = nzcv;
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = res;
+            regs[rd] = res;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_OR => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize] | regs[op.rs2 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1] | regs[rs2];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3458,8 +3483,8 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_OR_IMM => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize] | op.imm;
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1] | imm;
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3468,8 +3493,8 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_XOR => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize] ^ regs[op.rs2 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1] ^ regs[rs2];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3478,8 +3503,8 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_XOR_IMM => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize] ^ op.imm;
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1] ^ imm;
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3488,9 +3513,9 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_LSL => {
             let regs = cpu.flat_regs_mut();
-            let l = regs[op.rs1 as usize];
-            let r = regs[op.rs2 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let l = regs[rs1];
+            let r = regs[rs2];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 l << (r & 63)
             } else {
                 ((l as u32) << (r & 31)) as u64
@@ -3499,19 +3524,19 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_LSL_IMM => {
             let regs = cpu.flat_regs_mut();
-            let l = regs[op.rs1 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
-                l << (op.imm & 63)
+            let l = regs[rs1];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
+                l << (imm & 63)
             } else {
-                ((l as u32) << (op.imm & 31)) as u64
+                ((l as u32) << (imm & 31)) as u64
             };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_LSR => {
             let regs = cpu.flat_regs_mut();
-            let l = regs[op.rs1 as usize];
-            let r = regs[op.rs2 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let l = regs[rs1];
+            let r = regs[rs2];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 l >> (r & 63)
             } else {
                 ((l as u32) >> (r & 31)) as u64
@@ -3520,19 +3545,19 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_LSR_IMM => {
             let regs = cpu.flat_regs_mut();
-            let l = regs[op.rs1 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
-                l >> (op.imm & 63)
+            let l = regs[rs1];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
+                l >> (imm & 63)
             } else {
-                ((l as u32) >> (op.imm & 31)) as u64
+                ((l as u32) >> (imm & 31)) as u64
             };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ASR => {
             let regs = cpu.flat_regs_mut();
-            let l = regs[op.rs1 as usize];
-            let r = regs[op.rs2 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let l = regs[rs1];
+            let r = regs[rs2];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 ((l as i64) >> (r & 63)) as u64
             } else {
                 (((l as u32 as i32) >> (r & 31)) as u32) as u64
@@ -3541,18 +3566,18 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
         }
         PK_ASR_IMM => {
             let regs = cpu.flat_regs_mut();
-            let l = regs[op.rs1 as usize];
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
-                ((l as i64) >> (op.imm & 63)) as u64
+            let l = regs[rs1];
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
+                ((l as i64) >> (imm & 63)) as u64
             } else {
-                (((l as u32 as i32) >> (op.imm & 31)) as u32) as u64
+                (((l as u32 as i32) >> (imm & 31)) as u32) as u64
             };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_MUL => {
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize].wrapping_mul(regs[op.rs2 as usize]);
-            regs[op.rd as usize] = if (op.flags & PK_FLAG_IS64) != 0 {
+            let v = regs[rs1].wrapping_mul(regs[rs2]);
+            regs[rd] = if (flags & PK_FLAG_IS64) != 0 {
                 v
             } else {
                 v as u32 as u64
@@ -3560,56 +3585,52 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_CSET => {
-            let cond = Cond::from_u8(op.flags);
+            let cond = Cond::from_u8(flags);
             let v = u64::from(eval_cond(cpu.nzcv, cond));
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = v;
+            regs[rd] = v;
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_CSEL => {
-            let cond = Cond::from_u8(op.flags);
+            let cond = Cond::from_u8(flags);
             let take = eval_cond(cpu.nzcv, cond);
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let regs = cpu.flat_regs_mut();
-            let v = if take {
-                regs[op.rs1 as usize]
-            } else {
-                regs[op.rs2 as usize]
-            };
-            regs[op.rd as usize] = if is_64 { v } else { v as u32 as u64 };
+            let v = if take { regs[rs1] } else { regs[rs2] };
+            regs[rd] = if is_64 { v } else { v as u32 as u64 };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_SXT => {
-            let from = width_from_flags(op.flags);
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let from = width_from_flags(flags);
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let regs = cpu.flat_regs_mut();
-            let v = regs[op.rs1 as usize];
+            let v = regs[rs1];
             let res = match from {
                 Width::W8 => (v as u8 as i8 as i64) as u64,
                 Width::W16 => (v as u16 as i16 as i64) as u64,
                 Width::W32 => (v as u32 as i32 as i64) as u64,
                 Width::W64 | Width::W128 => v,
             };
-            regs[op.rd as usize] = if is_64 { res } else { res as u32 as u64 };
+            regs[rd] = if is_64 { res } else { res as u32 as u64 };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_ZXT => {
-            let from = width_from_flags(op.flags);
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let from = width_from_flags(flags);
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let regs = cpu.flat_regs_mut();
-            let res = regs[op.rs1 as usize] & width_mask(from);
-            regs[op.rd as usize] = if is_64 { res } else { res as u32 as u64 };
+            let res = regs[rs1] & width_mask(from);
+            regs[rd] = if is_64 { res } else { res as u32 as u64 };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_BFM => {
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let w: u32 = if is_64 { 64 } else { 32 };
             let w_mask = if is_64 { u64::MAX } else { u32::MAX as u64 };
-            let r = (op.rs2 as u32) & (w - 1);
-            let s = (op.rs3 as u32) & (w - 1);
+            let r = (rs2 as u32) & (w - 1);
+            let s = (rs3 as u32) & (w - 1);
             let regs = cpu.flat_regs_mut();
-            let d = regs[op.rd as usize] & w_mask;
-            let src_v = regs[op.rs1 as usize] & w_mask;
+            let d = regs[rd] & w_mask;
+            let src_v = regs[rs1] & w_mask;
             let res = if s >= r {
                 let width = s - r + 1;
                 let mask = if width == w {
@@ -3634,93 +3655,93 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
                 let dst_mask = (src_mask << lsb) & w_mask;
                 (d & !dst_mask) | (((src_v & src_mask) << lsb) & w_mask)
             };
-            regs[op.rd as usize] = if is_64 { res } else { res as u32 as u64 };
+            regs[rd] = if is_64 { res } else { res as u32 as u64 };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_SET_LAZY_FLAGS => {
             let regs = cpu.flat_regs_mut();
-            let va = regs[op.rs1 as usize];
-            let vb = if (op.flags & PK_FLAG_IMM_B) != 0 {
-                op.imm
+            let va = regs[rs1];
+            let vb = if (flags & PK_FLAG_IMM_B) != 0 {
+                imm
             } else {
-                regs[op.rs2 as usize]
+                regs[rs2]
             };
-            let vr = regs[op.rs3 as usize];
-            regs[16] = op.rd as u64;
+            let vr = regs[rs3];
+            regs[16] = rd as u64;
             regs[17] = va;
             regs[18] = vb;
             regs[19] = vr;
         }
         PK_SET_NZCV => {
-            cpu.nzcv = (cpu.flat_regs()[op.rs1 as usize] as u32) & 0xF000_0000;
+            cpu.nzcv = (cpu.flat_regs()[rs1] as u32) & 0xF000_0000;
         }
         PK_FMOV_GPR_TO_FP => {
-            let width = width_from_flags(op.flags);
-            let v = cpu.flat_regs()[op.rs1 as usize] & width_mask(width);
-            cpu.vec[op.rd as usize] = v as u128;
+            let width = width_from_flags(flags);
+            let v = cpu.flat_regs()[rs1] & width_mask(width);
+            cpu.vec[rd] = v as u128;
         }
         PK_FMOV_FP_TO_GPR => {
-            let width = width_from_flags(op.flags);
-            let v = (cpu.vec[op.rs1 as usize] as u64) & width_mask(width);
+            let width = width_from_flags(flags);
+            let v = (cpu.vec[rs1] as u64) & width_mask(width);
             let is_64 = matches!(width, Width::W64 | Width::W128);
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = if is_64 { v } else { v as u32 as u64 };
+            regs[rd] = if is_64 { v } else { v as u32 as u64 };
             regs[ZERO_SLOT as usize] = 0;
         }
         PK_FADD => {
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let a = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
-                let b = f64::from_bits(cpu.vec[op.rs2 as usize] as u64);
-                cpu.vec[op.rd as usize] = (a + b).to_bits() as u128;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let a = f64::from_bits(cpu.vec[rs1] as u64);
+                let b = f64::from_bits(cpu.vec[rs2] as u64);
+                cpu.vec[rd] = (a + b).to_bits() as u128;
             } else {
-                let a = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
-                let b = f32::from_bits(cpu.vec[op.rs2 as usize] as u32);
-                cpu.vec[op.rd as usize] = (a + b).to_bits() as u128;
+                let a = f32::from_bits(cpu.vec[rs1] as u32);
+                let b = f32::from_bits(cpu.vec[rs2] as u32);
+                cpu.vec[rd] = (a + b).to_bits() as u128;
             }
         }
         PK_FSUB => {
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let a = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
-                let b = f64::from_bits(cpu.vec[op.rs2 as usize] as u64);
-                cpu.vec[op.rd as usize] = (a - b).to_bits() as u128;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let a = f64::from_bits(cpu.vec[rs1] as u64);
+                let b = f64::from_bits(cpu.vec[rs2] as u64);
+                cpu.vec[rd] = (a - b).to_bits() as u128;
             } else {
-                let a = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
-                let b = f32::from_bits(cpu.vec[op.rs2 as usize] as u32);
-                cpu.vec[op.rd as usize] = (a - b).to_bits() as u128;
+                let a = f32::from_bits(cpu.vec[rs1] as u32);
+                let b = f32::from_bits(cpu.vec[rs2] as u32);
+                cpu.vec[rd] = (a - b).to_bits() as u128;
             }
         }
         PK_FMUL => {
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let a = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
-                let b = f64::from_bits(cpu.vec[op.rs2 as usize] as u64);
-                cpu.vec[op.rd as usize] = (a * b).to_bits() as u128;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let a = f64::from_bits(cpu.vec[rs1] as u64);
+                let b = f64::from_bits(cpu.vec[rs2] as u64);
+                cpu.vec[rd] = (a * b).to_bits() as u128;
             } else {
-                let a = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
-                let b = f32::from_bits(cpu.vec[op.rs2 as usize] as u32);
-                cpu.vec[op.rd as usize] = (a * b).to_bits() as u128;
+                let a = f32::from_bits(cpu.vec[rs1] as u32);
+                let b = f32::from_bits(cpu.vec[rs2] as u32);
+                cpu.vec[rd] = (a * b).to_bits() as u128;
             }
         }
         PK_FDIV => {
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let a = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
-                let b = f64::from_bits(cpu.vec[op.rs2 as usize] as u64);
-                cpu.vec[op.rd as usize] = (a / b).to_bits() as u128;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let a = f64::from_bits(cpu.vec[rs1] as u64);
+                let b = f64::from_bits(cpu.vec[rs2] as u64);
+                cpu.vec[rd] = (a / b).to_bits() as u128;
             } else {
-                let a = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
-                let b = f32::from_bits(cpu.vec[op.rs2 as usize] as u32);
-                cpu.vec[op.rd as usize] = (a / b).to_bits() as u128;
+                let a = f32::from_bits(cpu.vec[rs1] as u32);
+                let b = f32::from_bits(cpu.vec[rs2] as u32);
+                cpu.vec[rd] = (a / b).to_bits() as u128;
             }
         }
         PK_FCMP => {
-            let (a, b) = if (op.flags & PK_FLAG_IS64) != 0 {
+            let (a, b) = if (flags & PK_FLAG_IS64) != 0 {
                 (
-                    f64::from_bits(cpu.vec[op.rs1 as usize] as u64),
-                    f64::from_bits(cpu.vec[op.rs2 as usize] as u64),
+                    f64::from_bits(cpu.vec[rs1] as u64),
+                    f64::from_bits(cpu.vec[rs2] as u64),
                 )
             } else {
                 (
-                    f32::from_bits(cpu.vec[op.rs1 as usize] as u32) as f64,
-                    f32::from_bits(cpu.vec[op.rs2 as usize] as u32) as f64,
+                    f32::from_bits(cpu.vec[rs1] as u32) as f64,
+                    f32::from_bits(cpu.vec[rs2] as u32) as f64,
                 )
             };
             cpu.nzcv = if a.is_nan() || b.is_nan() {
@@ -3734,36 +3755,36 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
             };
         }
         PK_FABS => {
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let v = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
-                cpu.vec[op.rd as usize] = v.abs().to_bits() as u128;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let v = f64::from_bits(cpu.vec[rs1] as u64);
+                cpu.vec[rd] = v.abs().to_bits() as u128;
             } else {
-                let v = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
-                cpu.vec[op.rd as usize] = v.abs().to_bits() as u128;
+                let v = f32::from_bits(cpu.vec[rs1] as u32);
+                cpu.vec[rd] = v.abs().to_bits() as u128;
             }
         }
         PK_FNEG => {
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let v = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
-                cpu.vec[op.rd as usize] = (-v).to_bits() as u128;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let v = f64::from_bits(cpu.vec[rs1] as u64);
+                cpu.vec[rd] = (-v).to_bits() as u128;
             } else {
-                let v = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
-                cpu.vec[op.rd as usize] = (-v).to_bits() as u128;
+                let v = f32::from_bits(cpu.vec[rs1] as u32);
+                cpu.vec[rd] = (-v).to_bits() as u128;
             }
         }
         PK_FSQRT => {
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let v = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
-                cpu.vec[op.rd as usize] = v.sqrt().to_bits() as u128;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let v = f64::from_bits(cpu.vec[rs1] as u64);
+                cpu.vec[rd] = v.sqrt().to_bits() as u128;
             } else {
-                let v = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
-                cpu.vec[op.rd as usize] = v.sqrt().to_bits() as u128;
+                let v = f32::from_bits(cpu.vec[rs1] as u32);
+                cpu.vec[rd] = v.sqrt().to_bits() as u128;
             }
         }
         PK_FRINT => {
-            let mode = op.flags & 0x07;
-            if (op.flags & PK_FLAG_IS64) != 0 {
-                let v = f64::from_bits(cpu.vec[op.rs1 as usize] as u64);
+            let mode = flags & 0x07;
+            if (flags & PK_FLAG_IS64) != 0 {
+                let v = f64::from_bits(cpu.vec[rs1] as u64);
                 let r = match mode {
                     0 => v.round_ties_even(),
                     1 => v.ceil(),
@@ -3772,9 +3793,9 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
                     4 => v.round(),
                     _ => v.round_ties_even(),
                 };
-                cpu.vec[op.rd as usize] = r.to_bits() as u128;
+                cpu.vec[rd] = r.to_bits() as u128;
             } else {
-                let v = f32::from_bits(cpu.vec[op.rs1 as usize] as u32);
+                let v = f32::from_bits(cpu.vec[rs1] as u32);
                 let r = match mode {
                     0 => v.round_ties_even(),
                     1 => v.ceil(),
@@ -3783,39 +3804,59 @@ fn exec_packed_pure(cpu: &mut IrCpuState, op: PackedOp) {
                     4 => v.round(),
                     _ => v.round_ties_even(),
                 };
-                cpu.vec[op.rd as usize] = r.to_bits() as u128;
+                cpu.vec[rd] = r.to_bits() as u128;
             }
         }
         _ => unreachable!("non-pure PackedOp handled by caller"),
     }
 }
 
+/// Cold fallback context bundled into a single pointer register so `exec_packed_block_mem_hle`
+/// keeps all hot interpreter state (`regs`, `cur`/`end`, `mem_base`, `perm_base`, `arena_size`,
+/// `nzcv`, `has_exclusive`, `block`, `env`) inside ARM64 callee-saved registers with zero spills.
+struct PackedMemEnv<'a> {
+    mem: &'a GuestMemory,
+    tlb: &'a mut TlbCache,
+    hle_stats: Option<&'a BclHleStats>,
+    allow_hle: bool,
+}
+
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn exec_packed_rare_mem(
     cpu: &mut IrCpuState,
-    mem: &GuestMemory,
-    arena: FlatArenaView,
-    tlb: &mut TlbCache,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    env: &mut PackedMemEnv<'_>,
     block: &CachedBlock,
-    op: PackedOp,
-    hle_stats: Option<&BclHleStats>,
-    allow_hle: bool,
+    op: &PackedOp,
 ) -> Result<OpControl, String> {
-    match op.op {
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
+    let hdr = op.hdr;
+    let imm = op.imm;
+    let flags = PackedOp::hdr_flags(hdr);
+    let rd = PackedOp::hdr_rd(hdr);
+    let rs1 = PackedOp::hdr_rs1(hdr);
+    let rs2 = PackedOp::hdr_rs2(hdr);
+    let rs3 = PackedOp::hdr_rs3(hdr);
+    match PackedOp::hdr_op(hdr) {
         PK_BCL_HLE => {
-            if !allow_hle {
+            if !env.allow_hle {
                 return Ok(OpControl::Continue);
             }
-            if let Some(entry) = BclHleEntry::unpack(op.imm) {
+            if let Some(entry) = BclHleEntry::unpack(imm) {
                 let view = FlatMemView::from_raw(
                     arena.mem_base as *const u8,
                     arena.perm_base,
                     arena.arena_size,
                 );
                 if let HleResult::Handled { ret_pc } =
-                    dispatch_bcl_hle(entry, &mut cpu.gpr, view, hle_stats)
+                    dispatch_bcl_hle(entry, &mut cpu.gpr, view, env.hle_stats)
                 {
                     return Ok(OpControl::HleReturn(ret_pc));
                 }
@@ -3823,27 +3864,27 @@ fn exec_packed_rare_mem(
             Ok(OpControl::Continue)
         }
         PK_LOAD_SIGNED => {
-            let ea = cpu.flat_regs()[op.rs1 as usize].wrapping_add(op.imm);
-            let width = width_from_flags(op.flags);
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let ea = cpu.flat_regs()[rs1].wrapping_add(imm);
+            let width = width_from_flags(flags);
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let v = match width {
-                Width::W8 => (tlb_read_u8(tlb, mem, ea)? as i8 as i64) as u64,
-                Width::W16 => (tlb_read_u16(tlb, mem, ea)? as i16 as i64) as u64,
-                Width::W32 => (tlb_read_u32(tlb, mem, ea)? as i32 as i64) as u64,
-                Width::W64 => tlb_read_u64(tlb, mem, ea)?,
-                Width::W128 => tlb_read_u128(tlb, mem, ea)? as u64,
+                Width::W8 => (tlb_read_u8(env.tlb, env.mem, ea)? as i8 as i64) as u64,
+                Width::W16 => (tlb_read_u16(env.tlb, env.mem, ea)? as i16 as i64) as u64,
+                Width::W32 => (tlb_read_u32(env.tlb, env.mem, ea)? as i32 as i64) as u64,
+                Width::W64 => tlb_read_u64(env.tlb, env.mem, ea)?,
+                Width::W128 => tlb_read_u128(env.tlb, env.mem, ea)? as u64,
             };
             let regs = cpu.flat_regs_mut();
-            regs[op.rd as usize] = if is_64 { v } else { v as u32 as u64 };
+            regs[rd] = if is_64 { v } else { v as u32 as u64 };
             regs[ZERO_SLOT as usize] = 0;
             Ok(OpControl::Continue)
         }
         PK_LOAD_ABS => {
-            let width = width_from_flags(op.flags);
-            let signed = (op.flags & PK_FLAG_SIGNED) != 0;
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
-            let addr = op.imm;
-            if (op.flags & PK_FLAG_FP1) != 0 {
+            let width = width_from_flags(flags);
+            let signed = (flags & PK_FLAG_SIGNED) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
+            let addr = imm;
+            if (flags & PK_FLAG_FP1) != 0 {
                 let fast = match width {
                     Width::W64 => arena.read_u64(addr).map(|x| x as u128),
                     Width::W32 => arena.read_u32(addr).map(|x| x as u128),
@@ -3852,7 +3893,7 @@ fn exec_packed_rare_mem(
                     Width::W8 => arena.read_u8(addr).map(|x| x as u128),
                 };
                 if let Some(v) = fast {
-                    cpu.vec[op.rd as usize] = v;
+                    cpu.vec[rd] = v;
                     return Ok(OpControl::Continue);
                 }
             } else {
@@ -3875,34 +3916,34 @@ fn exec_packed_rare_mem(
                 };
                 if let Some(v) = fast {
                     let regs = cpu.flat_regs_mut();
-                    regs[op.rd as usize] = if is_64 { v } else { v as u32 as u64 };
+                    regs[rd] = if is_64 { v } else { v as u32 as u64 };
                     regs[ZERO_SLOT as usize] = 0;
                     return Ok(OpControl::Continue);
                 }
             }
-            let dst = fp_or_gpr_reg(op.rd, (op.flags & PK_FLAG_FP1) != 0);
-            exec_load_abs(cpu, mem, tlb, dst, addr, width, signed, is_64)?;
+            let dst = fp_or_gpr_reg(rd as u8, (flags & PK_FLAG_FP1) != 0);
+            exec_load_abs(cpu, env.mem, env.tlb, dst, addr, width, signed, is_64)?;
             Ok(OpControl::Continue)
         }
         PK_LOAD_PAIR | PK_LOAD_PAIR64 => {
-            let width = width_from_flags(op.flags);
-            let dst1 = fp_or_gpr_reg(op.rd, (op.flags & PK_FLAG_FP1) != 0);
-            let dst2 = fp_or_gpr_reg(op.rs1, (op.flags & PK_FLAG_FP2) != 0);
-            let addr = reg_from_flat_slot(op.rs2);
-            exec_load_pair(cpu, mem, tlb, dst1, dst2, addr, op.imm as i64, width)?;
+            let width = width_from_flags(flags);
+            let dst1 = fp_or_gpr_reg(rd as u8, (flags & PK_FLAG_FP1) != 0);
+            let dst2 = fp_or_gpr_reg(rs1 as u8, (flags & PK_FLAG_FP2) != 0);
+            let addr = reg_from_flat_slot(rs2 as u8);
+            exec_load_pair(cpu, env.mem, env.tlb, dst1, dst2, addr, imm as i64, width)?;
             Ok(OpControl::Continue)
         }
         PK_STORE_PAIR | PK_STORE_PAIR64 => {
-            let width = width_from_flags(op.flags);
-            let src1 = fp_or_gpr_reg(op.rs1, (op.flags & PK_FLAG_FP1) != 0);
-            let src2 = fp_or_gpr_reg(op.rs2, (op.flags & PK_FLAG_FP2) != 0);
-            let addr = reg_from_flat_slot(op.rs3);
-            exec_store_pair(cpu, mem, tlb, src1, src2, addr, op.imm as i64, width)?;
+            let width = width_from_flags(flags);
+            let src1 = fp_or_gpr_reg(rs1 as u8, (flags & PK_FLAG_FP1) != 0);
+            let src2 = fp_or_gpr_reg(rs2 as u8, (flags & PK_FLAG_FP2) != 0);
+            let addr = reg_from_flat_slot(rs3 as u8);
+            exec_store_pair(cpu, env.mem, env.tlb, src1, src2, addr, imm as i64, width)?;
             Ok(OpControl::Continue)
         }
         PK_EXT => {
-            let orig = block.ir.ops[op.aux as usize];
-            exec_op(cpu, mem, tlb, orig)
+            let orig = block.ir.ops[PackedOp::hdr_aux(hdr) as usize];
+            exec_op(cpu, env.mem, env.tlb, orig)
         }
         _ => {
             exec_packed_pure(cpu, op);
@@ -3915,14 +3956,23 @@ fn exec_packed_rare_mem(
 #[inline(never)]
 fn exec_packed_slow_load_mem(
     cpu: &mut IrCpuState,
-    mem: &GuestMemory,
-    arena: FlatArenaView,
-    tlb: &mut TlbCache,
-    op: PackedOp,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    env: &mut PackedMemEnv<'_>,
+    op: &PackedOp,
     ea: u64,
 ) -> Result<(), String> {
-    let width = width_from_flags(op.flags);
-    if (op.flags & PK_FLAG_FP1) != 0 {
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
+    let hdr = op.hdr;
+    let flags = PackedOp::hdr_flags(hdr);
+    let rd = PackedOp::hdr_rd(hdr);
+    let width = width_from_flags(flags);
+    if (flags & PK_FLAG_FP1) != 0 {
         let fast = match width {
             Width::W64 => arena.read_u64(ea).map(|x| x as u128),
             Width::W32 => arena.read_u32(ea).map(|x| x as u128),
@@ -3933,18 +3983,18 @@ fn exec_packed_slow_load_mem(
         let v = match fast {
             Some(v) => v,
             None => match width {
-                Width::W8 => tlb_read_u8(tlb, mem, ea)? as u128,
-                Width::W16 => tlb_read_u16(tlb, mem, ea)? as u128,
-                Width::W32 => tlb_read_u32(tlb, mem, ea)? as u128,
-                Width::W64 => tlb_read_u64(tlb, mem, ea)? as u128,
-                Width::W128 => tlb_read_u128(tlb, mem, ea)?,
+                Width::W8 => tlb_read_u8(env.tlb, env.mem, ea)? as u128,
+                Width::W16 => tlb_read_u16(env.tlb, env.mem, ea)? as u128,
+                Width::W32 => tlb_read_u32(env.tlb, env.mem, ea)? as u128,
+                Width::W64 => tlb_read_u64(env.tlb, env.mem, ea)? as u128,
+                Width::W128 => tlb_read_u128(env.tlb, env.mem, ea)?,
             },
         };
-        cpu.vec[op.rd as usize] = v;
+        cpu.vec[rd] = v;
     } else {
-        let v = mem_read_u64(tlb, mem, ea, width)?;
+        let v = mem_read_u64(env.tlb, env.mem, ea, width)?;
         let regs = cpu.flat_regs_mut();
-        regs[op.rd as usize] = v;
+        regs[rd] = v;
         regs[ZERO_SLOT as usize] = 0;
     }
     Ok(())
@@ -3954,15 +4004,24 @@ fn exec_packed_slow_load_mem(
 #[inline(never)]
 fn exec_packed_slow_store_mem(
     cpu: &mut IrCpuState,
-    mem: &GuestMemory,
-    arena: FlatArenaView,
-    tlb: &mut TlbCache,
-    op: PackedOp,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    env: &mut PackedMemEnv<'_>,
+    op: &PackedOp,
     ea: u64,
 ) -> Result<(), String> {
-    let width = width_from_flags(op.flags);
-    if (op.flags & PK_FLAG_FP1) != 0 {
-        let v = cpu.vec[op.rs1 as usize];
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
+    let hdr = op.hdr;
+    let flags = PackedOp::hdr_flags(hdr);
+    let rs1 = PackedOp::hdr_rs1(hdr);
+    let width = width_from_flags(flags);
+    if (flags & PK_FLAG_FP1) != 0 {
+        let v = cpu.vec[rs1];
         let hit = match width {
             Width::W64 => arena.write_u64(ea, v as u64),
             Width::W32 => arena.write_u32(ea, v as u32),
@@ -3972,29 +4031,33 @@ fn exec_packed_slow_store_mem(
         };
         if !hit {
             match width {
-                Width::W8 => tlb_write_u8(tlb, mem, ea, v as u8)?,
-                Width::W16 => tlb_write_u16(tlb, mem, ea, v as u16)?,
-                Width::W32 => tlb_write_u32(tlb, mem, ea, v as u32)?,
-                Width::W64 => tlb_write_u64(tlb, mem, ea, v as u64)?,
-                Width::W128 => tlb_write_u128(tlb, mem, ea, v)?,
+                Width::W8 => tlb_write_u8(env.tlb, env.mem, ea, v as u8)?,
+                Width::W16 => tlb_write_u16(env.tlb, env.mem, ea, v as u16)?,
+                Width::W32 => tlb_write_u32(env.tlb, env.mem, ea, v as u32)?,
+                Width::W64 => tlb_write_u64(env.tlb, env.mem, ea, v as u64)?,
+                Width::W128 => tlb_write_u128(env.tlb, env.mem, ea, v)?,
             }
         }
     } else {
-        let v = cpu.flat_regs()[op.rs1 as usize];
-        mem_write_u64(tlb, mem, ea, v, width)?;
+        let v = cpu.flat_regs()[rs1];
+        mem_write_u64(env.tlb, env.mem, ea, v, width)?;
     }
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
-unsafe fn exec_packed_bfm(regs: *mut u64, op: PackedOp) {
-    let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+unsafe fn exec_packed_bfm(regs: *mut u64, op: &PackedOp) {
+    let hdr = op.hdr;
+    let is_64 = (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0;
     let w: u32 = if is_64 { 64 } else { 32 };
     let w_mask = if is_64 { u64::MAX } else { u32::MAX as u64 };
-    let r = (op.rs2 as u32) & (w - 1);
-    let s = (op.rs3 as u32) & (w - 1);
-    let d = *regs.add(op.rd as usize) & w_mask;
-    let src_v = *regs.add(op.rs1 as usize) & w_mask;
+    let r = (PackedOp::hdr_rs2(hdr) as u32) & (w - 1);
+    let s = (PackedOp::hdr_rs3(hdr) as u32) & (w - 1);
+    let rd = PackedOp::hdr_rd(hdr);
+    let rs1 = PackedOp::hdr_rs1(hdr);
+    let d = *regs.add(rd) & w_mask;
+    let src_v = *regs.add(rs1) & w_mask;
     let res = if s >= r {
         let width = s - r + 1;
         let mask = if width == w {
@@ -4019,7 +4082,36 @@ unsafe fn exec_packed_bfm(regs: *mut u64, op: PackedOp) {
         let dst_mask = (src_mask << lsb) & w_mask;
         (d & !dst_mask) | (((src_v & src_mask) << lsb) & w_mask)
     };
-    *regs.add(op.rd as usize) = if is_64 { res } else { res as u32 as u64 };
+    *regs.add(rd) = if is_64 { res } else { res as u32 as u64 };
+}
+
+#[cold]
+#[inline(never)]
+fn exec_unpacked_block_mem_hle(
+    cpu: &mut IrCpuState,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    block: &CachedBlock,
+    env: &mut PackedMemEnv<'_>,
+) -> Result<OpControl, String> {
+    if env.allow_hle {
+        if let Some(entry) = block.hle {
+            let view = FlatMemView::from_raw(mem_base as *const u8, perm_base, arena_size);
+            if let HleResult::Handled { ret_pc } =
+                dispatch_bcl_hle(entry, &mut cpu.gpr, view, env.hle_stats)
+            {
+                return Ok(OpControl::HleReturn(ret_pc));
+            }
+        }
+    }
+    for &op in &block.ir.ops {
+        let ctrl = exec_op(cpu, env.mem, env.tlb, op)?;
+        if !matches!(ctrl, OpControl::Continue) {
+            return Ok(ctrl);
+        }
+    }
+    Ok(OpControl::Continue)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4031,43 +4123,45 @@ fn exec_packed_block_mem(
     tlb: &mut TlbCache,
     block: &CachedBlock,
 ) -> Result<OpControl, String> {
-    exec_packed_block_mem_hle(cpu, mem, arena, tlb, block, None, false)
+    let mut env = PackedMemEnv {
+        mem,
+        tlb,
+        hle_stats: None,
+        allow_hle: false,
+    };
+    exec_packed_block_mem_hle(
+        cpu,
+        arena.mem_base,
+        arena.perm_base,
+        arena.arena_size,
+        block,
+        &mut env,
+    )
 }
 
-#[inline(always)]
+#[inline(never)]
 fn exec_packed_block_mem_hle(
     cpu: &mut IrCpuState,
-    mem: &GuestMemory,
-    arena: FlatArenaView,
-    tlb: &mut TlbCache,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
     block: &CachedBlock,
-    hle_stats: Option<&BclHleStats>,
-    allow_hle: bool,
+    env: &mut PackedMemEnv<'_>,
 ) -> Result<OpControl, String> {
-    if block.packed.is_empty() && !block.ir.ops.is_empty() {
-        if allow_hle {
-            if let Some(entry) = block.hle {
-                let view = FlatMemView::from_raw(
-                    arena.mem_base as *const u8,
-                    arena.perm_base,
-                    arena.arena_size,
-                );
-                if let HleResult::Handled { ret_pc } =
-                    dispatch_bcl_hle(entry, &mut cpu.gpr, view, hle_stats)
-                {
-                    return Ok(OpControl::HleReturn(ret_pc));
-                }
-            }
-        }
-        for &op in &block.ir.ops {
-            let ctrl = exec_op(cpu, mem, tlb, op)?;
-            if !matches!(ctrl, OpControl::Continue) {
-                return Ok(ctrl);
-            }
+    if block.packed.is_empty() {
+        if !block.ir.ops.is_empty() {
+            return exec_unpacked_block_mem_hle(
+                cpu, mem_base, perm_base, arena_size, block, env,
+            );
         }
         return Ok(OpControl::Continue);
     }
 
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
     let mut nzcv = cpu.nzcv;
     let mut has_exclusive = cpu.exclusive_addr.is_some();
     // SAFETY: `compile_packed` validates every GPR/TMP/ZERO register index `< FLAT_REG_COUNT`
@@ -4076,68 +4170,82 @@ fn exec_packed_block_mem_hle(
     // afterward so no aliased `&mut` exists while `regs` is dereferenced.
     let mut regs = cpu.flat_regs_mut().as_mut_ptr();
 
-    for &op in block.packed.iter() {
-        match op.op {
+    for op in block.packed.iter() {
+        let hdr = op.hdr;
+        let imm = op.imm;
+        match PackedOp::hdr_op(hdr) {
             PK_NOP => {}
             PK_MOV_IMM => unsafe {
-                debug_assert!((op.rd as usize) < ZERO_SLOT as usize);
-                *regs.add(op.rd as usize) = op.imm;
+                let rd = PackedOp::hdr_rd(hdr);
+                debug_assert!(rd < ZERO_SLOT as usize);
+                *regs.add(rd) = imm;
             },
             PK_MOV_REG => unsafe {
-                debug_assert!((op.rd as usize) < ZERO_SLOT as usize);
-                debug_assert!((op.rs1 as usize) < FLAT_REG_COUNT);
-                let v = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let rd = PackedOp::hdr_rd(hdr);
+                let rs1 = PackedOp::hdr_rs1(hdr);
+                debug_assert!(rd < ZERO_SLOT as usize);
+                debug_assert!(rs1 < FLAT_REG_COUNT);
+                let v = *regs.add(rs1);
+                *regs.add(rd) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0 {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_ADD64 => unsafe {
-                *regs.add(op.rd as usize) =
-                    (*regs.add(op.rs1 as usize)).wrapping_add(*regs.add(op.rs2 as usize));
+                *regs.add(PackedOp::hdr_rd(hdr)) = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_add(*regs.add(PackedOp::hdr_rs2(hdr)));
             },
             PK_ADD_IMM64 => unsafe {
-                *regs.add(op.rd as usize) = (*regs.add(op.rs1 as usize)).wrapping_add(op.imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm);
             },
             PK_SUB64 => unsafe {
-                *regs.add(op.rd as usize) =
-                    (*regs.add(op.rs1 as usize)).wrapping_sub(*regs.add(op.rs2 as usize));
+                *regs.add(PackedOp::hdr_rd(hdr)) = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_sub(*regs.add(PackedOp::hdr_rs2(hdr)));
             },
             PK_SUB_IMM64 => unsafe {
-                *regs.add(op.rd as usize) = (*regs.add(op.rs1 as usize)).wrapping_sub(op.imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_sub(imm);
             },
             PK_SUBS_IMM64 => unsafe {
-                let (res, f) = sub_flags64(*regs.add(op.rs1 as usize), op.imm);
+                let (res, f) = sub_flags64(*regs.add(PackedOp::hdr_rs1(hdr)), imm);
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
             },
             PK_XOR64 => unsafe {
-                *regs.add(op.rd as usize) = *regs.add(op.rs1 as usize) ^ *regs.add(op.rs2 as usize);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    *regs.add(PackedOp::hdr_rs1(hdr)) ^ *regs.add(PackedOp::hdr_rs2(hdr));
             },
             PK_AND64 => unsafe {
-                *regs.add(op.rd as usize) = *regs.add(op.rs1 as usize) & *regs.add(op.rs2 as usize);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    *regs.add(PackedOp::hdr_rs1(hdr)) & *regs.add(PackedOp::hdr_rs2(hdr));
             },
             PK_OR64 => unsafe {
-                *regs.add(op.rd as usize) = *regs.add(op.rs1 as usize) | *regs.add(op.rs2 as usize);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    *regs.add(PackedOp::hdr_rs1(hdr)) | *regs.add(PackedOp::hdr_rs2(hdr));
             },
             PK_LOAD64 => {
-                let ea = unsafe { (*regs.add(op.rs1 as usize)).wrapping_add(op.imm) };
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm) };
                 if let Some(v) = arena.read_u64(ea) {
                     unsafe {
-                        *regs.add(op.rd as usize) = v;
+                        *regs.add(PackedOp::hdr_rd(hdr)) = v;
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_slow_load_mem(cpu, mem, arena, tlb, op, ea)?;
+                    exec_packed_slow_load_mem(
+                        cpu, mem_base, perm_base, arena_size, env, op, ea,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_STORE64 => {
-                let ea = unsafe { (*regs.add(op.rs2 as usize)).wrapping_add(op.imm) };
-                if !arena.write_u64(ea, unsafe { *regs.add(op.rs1 as usize) }) {
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs2(hdr))).wrapping_add(imm) };
+                if !arena.write_u64(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) }) {
                     cpu.nzcv = nzcv;
-                    exec_packed_slow_store_mem(cpu, mem, arena, tlb, op, ea)?;
+                    exec_packed_slow_store_mem(
+                        cpu, mem_base, perm_base, arena_size, env, op, ea,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
                 if has_exclusive {
@@ -4149,22 +4257,28 @@ fn exec_packed_block_mem_hle(
                 }
             }
             PK_LOAD_PAIR64 => {
-                let ea = unsafe { (*regs.add(op.rs2 as usize)).wrapping_add(op.imm) };
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs2(hdr))).wrapping_add(imm) };
                 if let Some((v1, v2)) = arena.read_pair_u64(ea) {
                     unsafe {
-                        *regs.add(op.rd as usize) = v1;
-                        *regs.add(op.rs1 as usize) = v2;
+                        *regs.add(PackedOp::hdr_rd(hdr)) = v1;
+                        *regs.add(PackedOp::hdr_rs1(hdr)) = v2;
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_rare_mem(cpu, mem, arena, tlb, block, op, hle_stats, allow_hle)?;
+                    exec_packed_rare_mem(
+                        cpu, mem_base, perm_base, arena_size, env, block, op,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_STORE_PAIR64 => {
-                let ea = unsafe { (*regs.add(op.rs3 as usize)).wrapping_add(op.imm) };
-                let (v1, v2) =
-                    unsafe { (*regs.add(op.rs1 as usize), *regs.add(op.rs2 as usize)) };
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs3(hdr))).wrapping_add(imm) };
+                let (v1, v2) = unsafe {
+                    (
+                        *regs.add(PackedOp::hdr_rs1(hdr)),
+                        *regs.add(PackedOp::hdr_rs2(hdr)),
+                    )
+                };
                 if arena.write_pair_u64(ea, v1, v2) {
                     if has_exclusive {
                         if let Some(ex) = cpu.exclusive_addr {
@@ -4177,38 +4291,46 @@ fn exec_packed_block_mem_hle(
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_rare_mem(cpu, mem, arena, tlb, block, op, hle_stats, allow_hle)?;
+                    exec_packed_rare_mem(
+                        cpu, mem_base, perm_base, arena_size, env, block, op,
+                    )?;
                     has_exclusive = cpu.exclusive_addr.is_some();
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_ADD => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_add(*regs.add(op.rs2 as usize));
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_add(*regs.add(PackedOp::hdr_rs2(hdr)));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_ADD_IMM => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_add(op.imm);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_SUB => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_sub(*regs.add(op.rs2 as usize));
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_sub(*regs.add(PackedOp::hdr_rs2(hdr)));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_SUB_IMM => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_sub(op.imm);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_sub(imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
@@ -4216,208 +4338,226 @@ fn exec_packed_block_mem_hle(
             },
             PK_ADDS => unsafe {
                 let (res, f) = add_with_carry(
-                    *regs.add(op.rs1 as usize),
-                    *regs.add(op.rs2 as usize),
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    *regs.add(PackedOp::hdr_rs2(hdr)),
                     0,
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_ADDS_IMM => unsafe {
                 let (res, f) = add_with_carry(
-                    *regs.add(op.rs1 as usize),
-                    op.imm,
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    imm,
                     0,
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_SUBS => unsafe {
                 let (res, f) = sub_flags(
-                    *regs.add(op.rs1 as usize),
-                    *regs.add(op.rs2 as usize),
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    *regs.add(PackedOp::hdr_rs2(hdr)),
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_SUBS_IMM => unsafe {
                 let (res, f) = sub_flags(
-                    *regs.add(op.rs1 as usize),
-                    op.imm,
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    imm,
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_AND => unsafe {
-                let v = *regs.add(op.rs1 as usize) & *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) & *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_AND_IMM => unsafe {
-                let v = *regs.add(op.rs1 as usize) & op.imm;
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) & imm;
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_ANDS => unsafe {
-                let is_64 = (op.flags & PK_FLAG_IS64) != 0;
-                let raw = *regs.add(op.rs1 as usize) & *regs.add(op.rs2 as usize);
+                let is_64 = (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0;
+                let raw = *regs.add(PackedOp::hdr_rs1(hdr)) & *regs.add(PackedOp::hdr_rs2(hdr));
                 let res = if is_64 { raw } else { raw as u32 as u64 };
                 nzcv = logic_flags(res, is_64);
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_ANDS_IMM => unsafe {
-                let is_64 = (op.flags & PK_FLAG_IS64) != 0;
-                let raw = *regs.add(op.rs1 as usize) & op.imm;
+                let is_64 = (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0;
+                let raw = *regs.add(PackedOp::hdr_rs1(hdr)) & imm;
                 let res = if is_64 { raw } else { raw as u32 as u64 };
                 nzcv = logic_flags(res, is_64);
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_OR => unsafe {
-                let v = *regs.add(op.rs1 as usize) | *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) | *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_OR_IMM => unsafe {
-                let v = *regs.add(op.rs1 as usize) | op.imm;
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) | imm;
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_XOR => unsafe {
-                let v = *regs.add(op.rs1 as usize) ^ *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) ^ *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_XOR_IMM => unsafe {
-                let v = *regs.add(op.rs1 as usize) ^ op.imm;
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) ^ imm;
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_LSL => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                let r = *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                let r = *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     l << (r & 63)
                 } else {
                     ((l as u32) << (r & 31)) as u64
                 };
             },
             PK_LSL_IMM => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
-                    l << (op.imm & 63)
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
+                    l << (imm & 63)
                 } else {
-                    ((l as u32) << (op.imm & 31)) as u64
+                    ((l as u32) << (imm & 31)) as u64
                 };
             },
             PK_LSR => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                let r = *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                let r = *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     l >> (r & 63)
                 } else {
                     ((l as u32) >> (r & 31)) as u64
                 };
             },
             PK_LSR_IMM => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
-                    l >> (op.imm & 63)
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
+                    l >> (imm & 63)
                 } else {
-                    ((l as u32) >> (op.imm & 31)) as u64
+                    ((l as u32) >> (imm & 31)) as u64
                 };
             },
             PK_ASR => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                let r = *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                let r = *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     ((l as i64) >> (r & 63)) as u64
                 } else {
                     (((l as u32 as i32) >> (r & 31)) as u32) as u64
                 };
             },
             PK_ASR_IMM => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
-                    ((l as i64) >> (op.imm & 63)) as u64
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
+                    ((l as i64) >> (imm & 63)) as u64
                 } else {
-                    (((l as u32 as i32) >> (op.imm & 31)) as u32) as u64
+                    (((l as u32 as i32) >> (imm & 31)) as u32) as u64
                 };
             },
             PK_MUL => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_mul(*regs.add(op.rs2 as usize));
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_mul(*regs.add(PackedOp::hdr_rs2(hdr)));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_CSEL => unsafe {
-                let take = eval_cond(nzcv, Cond::from_u8(op.flags));
+                let flags = PackedOp::hdr_flags(hdr);
+                let take = eval_cond(nzcv, Cond::from_u8(flags));
                 let v = if take {
-                    *regs.add(op.rs1 as usize)
+                    *regs.add(PackedOp::hdr_rs1(hdr))
                 } else {
-                    *regs.add(op.rs2 as usize)
+                    *regs.add(PackedOp::hdr_rs2(hdr))
                 };
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (flags & PK_FLAG_IS64) != 0 {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_CSET => unsafe {
-                *regs.add(op.rd as usize) = u64::from(eval_cond(nzcv, Cond::from_u8(op.flags)));
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    u64::from(eval_cond(nzcv, Cond::from_u8(PackedOp::hdr_flags(hdr))));
             },
             PK_SXT => unsafe {
-                let v = *regs.add(op.rs1 as usize);
-                let res = match op.flags & 0x07 {
+                let flags = PackedOp::hdr_flags(hdr);
+                let v = *regs.add(PackedOp::hdr_rs1(hdr));
+                let res = match flags & 0x07 {
                     0 => (v as u8 as i8 as i64) as u64,
                     1 => (v as u16 as i16 as i64) as u64,
                     2 => (v as u32 as i32 as i64) as u64,
                     _ => v,
                 };
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (flags & PK_FLAG_IS64) != 0 {
                     res
                 } else {
                     res as u32 as u64
                 };
             },
             PK_ZXT => unsafe {
-                let v = *regs.add(op.rs1 as usize);
-                let res = match op.flags & 0x07 {
+                let flags = PackedOp::hdr_flags(hdr);
+                let v = *regs.add(PackedOp::hdr_rs1(hdr));
+                let res = match flags & 0x07 {
                     0 => v & 0xFF,
                     1 => v & 0xFFFF,
                     2 => v & 0xFFFF_FFFF,
                     _ => v,
                 };
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (flags & PK_FLAG_IS64) != 0 {
                     res
                 } else {
                     res as u32 as u64
@@ -4427,8 +4567,8 @@ fn exec_packed_block_mem_hle(
                 exec_packed_bfm(regs, op);
             },
             PK_LOAD => {
-                let ea = unsafe { (*regs.add(op.rs1 as usize)).wrapping_add(op.imm) };
-                let hit = match op.flags {
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm) };
+                let hit = match PackedOp::hdr_flags(hdr) {
                     3 => arena.read_u64(ea),
                     2 => arena.read_u32(ea).map(|v| v as u64),
                     1 => arena.read_u16(ea).map(|v| v as u64),
@@ -4437,18 +4577,21 @@ fn exec_packed_block_mem_hle(
                 };
                 if let Some(v) = hit {
                     unsafe {
-                        *regs.add(op.rd as usize) = v;
+                        *regs.add(PackedOp::hdr_rd(hdr)) = v;
                         *regs.add(ZERO_SLOT as usize) = 0;
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_slow_load_mem(cpu, mem, arena, tlb, op, ea)?;
+                    exec_packed_slow_load_mem(
+                        cpu, mem_base, perm_base, arena_size, env, op, ea,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_LOAD_SIGNED => {
-                let ea = unsafe { (*regs.add(op.rs1 as usize)).wrapping_add(op.imm) };
-                let hit = match op.flags & 0x07 {
+                let flags = PackedOp::hdr_flags(hdr);
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm) };
+                let hit = match flags & 0x07 {
                     0 => arena.read_u8(ea).map(|v| (v as i8 as i64) as u64),
                     1 => arena.read_u16(ea).map(|v| (v as i16 as i64) as u64),
                     2 => arena.read_u32(ea).map(|v| (v as i32 as i64) as u64),
@@ -4457,7 +4600,7 @@ fn exec_packed_block_mem_hle(
                 };
                 if let Some(v) = hit {
                     unsafe {
-                        *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                        *regs.add(PackedOp::hdr_rd(hdr)) = if (flags & PK_FLAG_IS64) != 0 {
                             v
                         } else {
                             v as u32 as u64
@@ -4466,22 +4609,26 @@ fn exec_packed_block_mem_hle(
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_rare_mem(cpu, mem, arena, tlb, block, op, hle_stats, allow_hle)?;
+                    exec_packed_rare_mem(
+                        cpu, mem_base, perm_base, arena_size, env, block, op,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_STORE => {
-                let ea = unsafe { (*regs.add(op.rs2 as usize)).wrapping_add(op.imm) };
-                let hit = match op.flags {
-                    3 => arena.write_u64(ea, unsafe { *regs.add(op.rs1 as usize) }),
-                    2 => arena.write_u32(ea, unsafe { *regs.add(op.rs1 as usize) } as u32),
-                    1 => arena.write_u16(ea, unsafe { *regs.add(op.rs1 as usize) } as u16),
-                    0 => arena.write_u8(ea, unsafe { *regs.add(op.rs1 as usize) } as u8),
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs2(hdr))).wrapping_add(imm) };
+                let hit = match PackedOp::hdr_flags(hdr) {
+                    3 => arena.write_u64(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) }),
+                    2 => arena.write_u32(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) } as u32),
+                    1 => arena.write_u16(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) } as u16),
+                    0 => arena.write_u8(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) } as u8),
                     _ => false,
                 };
                 if !hit {
                     cpu.nzcv = nzcv;
-                    exec_packed_slow_store_mem(cpu, mem, arena, tlb, op, ea)?;
+                    exec_packed_slow_store_mem(
+                        cpu, mem_base, perm_base, arena_size, env, op, ea,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
                 if has_exclusive {
@@ -4493,30 +4640,36 @@ fn exec_packed_block_mem_hle(
                 }
             }
             PK_LOAD_PAIR => {
-                let ea = unsafe { (*regs.add(op.rs2 as usize)).wrapping_add(op.imm) };
-                let hit = match op.flags {
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs2(hdr))).wrapping_add(imm) };
+                let hit = match PackedOp::hdr_flags(hdr) {
                     3 => arena.read_pair_u64(ea),
                     2 => arena.read_pair_u32(ea),
                     _ => None,
                 };
                 if let Some((v1, v2)) = hit {
                     unsafe {
-                        *regs.add(op.rd as usize) = v1;
-                        *regs.add(op.rs1 as usize) = v2;
+                        *regs.add(PackedOp::hdr_rd(hdr)) = v1;
+                        *regs.add(PackedOp::hdr_rs1(hdr)) = v2;
                         *regs.add(ZERO_SLOT as usize) = 0;
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_rare_mem(cpu, mem, arena, tlb, block, op, hle_stats, allow_hle)?;
+                    exec_packed_rare_mem(
+                        cpu, mem_base, perm_base, arena_size, env, block, op,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_STORE_PAIR => {
-                let ea = unsafe { (*regs.add(op.rs3 as usize)).wrapping_add(op.imm) };
-                let hit_stride = match op.flags {
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs3(hdr))).wrapping_add(imm) };
+                let hit_stride = match PackedOp::hdr_flags(hdr) {
                     3 => {
-                        let (v1, v2) =
-                            unsafe { (*regs.add(op.rs1 as usize), *regs.add(op.rs2 as usize)) };
+                        let (v1, v2) = unsafe {
+                            (
+                                *regs.add(PackedOp::hdr_rs1(hdr)),
+                                *regs.add(PackedOp::hdr_rs2(hdr)),
+                            )
+                        };
                         if arena.write_pair_u64(ea, v1, v2) {
                             8u64
                         } else {
@@ -4524,8 +4677,12 @@ fn exec_packed_block_mem_hle(
                         }
                     }
                     2 => {
-                        let (v1, v2) =
-                            unsafe { (*regs.add(op.rs1 as usize), *regs.add(op.rs2 as usize)) };
+                        let (v1, v2) = unsafe {
+                            (
+                                *regs.add(PackedOp::hdr_rs1(hdr)),
+                                *regs.add(PackedOp::hdr_rs2(hdr)),
+                            )
+                        };
                         if arena.write_pair_u32(ea, v1 as u32, v2 as u32) {
                             4u64
                         } else {
@@ -4546,31 +4703,34 @@ fn exec_packed_block_mem_hle(
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_rare_mem(cpu, mem, arena, tlb, block, op, hle_stats, allow_hle)?;
+                    exec_packed_rare_mem(
+                        cpu, mem_base, perm_base, arena_size, env, block, op,
+                    )?;
                     has_exclusive = cpu.exclusive_addr.is_some();
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_SET_LAZY_FLAGS => unsafe {
-                let va = *regs.add(op.rs1 as usize);
-                let vb = if (op.flags & PK_FLAG_IMM_B) != 0 {
-                    op.imm
+                let va = *regs.add(PackedOp::hdr_rs1(hdr));
+                let vb = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IMM_B) != 0 {
+                    imm
                 } else {
-                    *regs.add(op.rs2 as usize)
+                    *regs.add(PackedOp::hdr_rs2(hdr))
                 };
-                let vr = *regs.add(op.rs3 as usize);
-                *regs.add(16) = op.rd as u64;
+                let vr = *regs.add(PackedOp::hdr_rs3(hdr));
+                *regs.add(16) = PackedOp::hdr_rd(hdr) as u64;
                 *regs.add(17) = va;
                 *regs.add(18) = vb;
                 *regs.add(19) = vr;
             },
             PK_SET_NZCV => unsafe {
-                nzcv = (*regs.add(op.rs1 as usize) as u32) & 0xF000_0000;
+                nzcv = (*regs.add(PackedOp::hdr_rs1(hdr)) as u32) & 0xF000_0000;
             },
             _ => {
                 cpu.nzcv = nzcv;
-                let ctrl =
-                    exec_packed_rare_mem(cpu, mem, arena, tlb, block, op, hle_stats, allow_hle)?;
+                let ctrl = exec_packed_rare_mem(
+                    cpu, mem_base, perm_base, arena_size, env, block, op,
+                )?;
                 nzcv = cpu.nzcv;
                 has_exclusive = cpu.exclusive_addr.is_some();
                 if !matches!(ctrl, OpControl::Continue) {
@@ -5610,19 +5770,39 @@ fn eval_term_bus<B: IrMemBus>(
     Ok(pair)
 }
 
+/// Cold fallback context bundled into a single pointer register so `exec_packed_block_bus`
+/// keeps all hot interpreter state (`regs`, `cur`/`end`, `mem_base`, `perm_base`, `arena_size`,
+/// `nzcv`, `has_exclusive`, `block`, `env`) inside ARM64 callee-saved registers with zero spills.
+struct PackedBusEnv<'a, B: IrMemBus> {
+    bus: &'a mut B,
+    hle_stats: Option<&'a BclHleStats>,
+    allow_hle: bool,
+}
+
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn exec_packed_rare_bus<B: IrMemBus>(
     cpu: &mut IrCpuState,
-    bus: &mut B,
-    arena: FlatArenaView,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    env: &mut PackedBusEnv<'_, B>,
     block: &CachedBlock,
-    op_idx: usize,
-    op: PackedOp,
-    hle_stats: Option<&BclHleStats>,
-    allow_hle: bool,
+    op: &PackedOp,
 ) -> Result<Option<u64>, IrBusFault> {
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
+    let hdr = op.hdr;
+    let imm = op.imm;
+    let flags = PackedOp::hdr_flags(hdr);
+    let rd = PackedOp::hdr_rd(hdr);
+    let rs1 = PackedOp::hdr_rs1(hdr);
+    let rs2 = PackedOp::hdr_rs2(hdr);
+    let rs3 = PackedOp::hdr_rs3(hdr);
+    let op_idx = PackedOp::hdr_aux(hdr) as usize;
     let make_fault = |cpu: &mut IrCpuState, idx: usize, message: String| {
         let (fault_pc, insns_before) = block.ir.fault_info_for_op(idx);
         cpu.pc = fault_pc;
@@ -5633,20 +5813,20 @@ fn exec_packed_rare_bus<B: IrMemBus>(
             message,
         }
     };
-    match op.op {
+    match PackedOp::hdr_op(hdr) {
         PK_BCL_HLE => {
-            if !allow_hle {
+            if !env.allow_hle {
                 return Ok(None);
             }
-            if let Some(entry) = BclHleEntry::unpack(op.imm) {
+            if let Some(entry) = BclHleEntry::unpack(imm) {
                 let view = FlatMemView::from_raw_with_sparse(
                     arena.mem_base as *const u8,
                     arena.perm_base,
                     arena.arena_size,
-                    bus.hle_sparse_read(),
+                    env.bus.hle_sparse_read(),
                 );
                 if let HleResult::Handled { ret_pc } =
-                    dispatch_bcl_hle(entry, &mut cpu.gpr, view, hle_stats)
+                    dispatch_bcl_hle(entry, &mut cpu.gpr, view, env.hle_stats)
                 {
                     return Ok(Some(ret_pc));
                 }
@@ -5654,9 +5834,9 @@ fn exec_packed_rare_bus<B: IrMemBus>(
             Ok(None)
         }
         PK_LOAD_SIGNED => {
-            let ea = cpu.flat_regs()[op.rs1 as usize].wrapping_add(op.imm);
-            let width = width_from_flags(op.flags);
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
+            let ea = cpu.flat_regs()[rs1].wrapping_add(imm);
+            let width = width_from_flags(flags);
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
             let fast = match width {
                 Width::W8 => arena.read_u8(ea).map(|x| (x as i8 as i64) as u64),
                 Width::W16 => arena.read_u16(ea).map(|x| (x as i16 as i64) as u64),
@@ -5667,26 +5847,26 @@ fn exec_packed_rare_bus<B: IrMemBus>(
             let v = match fast {
                 Some(v) => v,
                 None => match width {
-                    Width::W8 => bus.read_u8(ea).map(|x| (x as i8 as i64) as u64),
-                    Width::W16 => bus.read_u16(ea).map(|x| (x as i16 as i64) as u64),
-                    Width::W32 => bus.read_u32(ea).map(|x| (x as i32 as i64) as u64),
-                    Width::W64 => bus.read_u64(ea),
-                    Width::W128 => bus.read_u128(ea).map(|x| x as u64),
+                    Width::W8 => env.bus.read_u8(ea).map(|x| (x as i8 as i64) as u64),
+                    Width::W16 => env.bus.read_u16(ea).map(|x| (x as i16 as i64) as u64),
+                    Width::W32 => env.bus.read_u32(ea).map(|x| (x as i32 as i64) as u64),
+                    Width::W64 => env.bus.read_u64(ea),
+                    Width::W128 => env.bus.read_u128(ea).map(|x| x as u64),
                 }
                 .map_err(|m| make_fault(cpu, op_idx, m))?,
             };
             let regs = cpu.flat_regs_mut();
-            if op.rd != ZERO_SLOT {
-                regs[op.rd as usize] = if is_64 { v } else { v as u32 as u64 };
+            if rd != ZERO_SLOT as usize {
+                regs[rd] = if is_64 { v } else { v as u32 as u64 };
             }
             Ok(None)
         }
         PK_LOAD_ABS => {
-            let width = width_from_flags(op.flags);
-            let signed = (op.flags & PK_FLAG_SIGNED) != 0;
-            let is_64 = (op.flags & PK_FLAG_IS64) != 0;
-            let addr = op.imm;
-            if (op.flags & PK_FLAG_FP1) != 0 {
+            let width = width_from_flags(flags);
+            let signed = (flags & PK_FLAG_SIGNED) != 0;
+            let is_64 = (flags & PK_FLAG_IS64) != 0;
+            let addr = imm;
+            if (flags & PK_FLAG_FP1) != 0 {
                 let fast = match width {
                     Width::W64 => arena.read_u64(addr).map(|x| x as u128),
                     Width::W32 => arena.read_u32(addr).map(|x| x as u128),
@@ -5695,7 +5875,7 @@ fn exec_packed_rare_bus<B: IrMemBus>(
                     Width::W8 => arena.read_u8(addr).map(|x| x as u128),
                 };
                 if let Some(v) = fast {
-                    cpu.vec[op.rd as usize] = v;
+                    cpu.vec[rd] = v;
                     return Ok(None);
                 }
             } else {
@@ -5718,39 +5898,39 @@ fn exec_packed_rare_bus<B: IrMemBus>(
                 };
                 if let Some(v) = fast {
                     let regs = cpu.flat_regs_mut();
-                    if op.rd != ZERO_SLOT {
-                        regs[op.rd as usize] = if is_64 { v } else { v as u32 as u64 };
+                    if rd != ZERO_SLOT as usize {
+                        regs[rd] = if is_64 { v } else { v as u32 as u64 };
                     }
                     return Ok(None);
                 }
             }
-            let dst = fp_or_gpr_reg(op.rd, (op.flags & PK_FLAG_FP1) != 0);
-            exec_load_abs_bus(cpu, bus, dst, addr, width, signed, is_64)
+            let dst = fp_or_gpr_reg(rd as u8, (flags & PK_FLAG_FP1) != 0);
+            exec_load_abs_bus(cpu, env.bus, dst, addr, width, signed, is_64)
                 .map_err(|m| make_fault(cpu, op_idx, m))?;
             Ok(None)
         }
         PK_LOAD_PAIR | PK_LOAD_PAIR64 => {
-            let width = width_from_flags(op.flags);
-            let dst1 = fp_or_gpr_reg(op.rd, (op.flags & PK_FLAG_FP1) != 0);
-            let dst2 = fp_or_gpr_reg(op.rs1, (op.flags & PK_FLAG_FP2) != 0);
-            let addr = reg_from_flat_slot(op.rs2);
-            exec_load_pair_bus(cpu, bus, dst1, dst2, addr, op.imm as i64, width)
+            let width = width_from_flags(flags);
+            let dst1 = fp_or_gpr_reg(rd as u8, (flags & PK_FLAG_FP1) != 0);
+            let dst2 = fp_or_gpr_reg(rs1 as u8, (flags & PK_FLAG_FP2) != 0);
+            let addr = reg_from_flat_slot(rs2 as u8);
+            exec_load_pair_bus(cpu, env.bus, dst1, dst2, addr, imm as i64, width)
                 .map_err(|m| make_fault(cpu, op_idx, m))?;
             Ok(None)
         }
         PK_STORE_PAIR | PK_STORE_PAIR64 => {
-            let width = width_from_flags(op.flags);
-            let src1 = fp_or_gpr_reg(op.rs1, (op.flags & PK_FLAG_FP1) != 0);
-            let src2 = fp_or_gpr_reg(op.rs2, (op.flags & PK_FLAG_FP2) != 0);
-            let addr = reg_from_flat_slot(op.rs3);
-            exec_store_pair_bus(cpu, bus, src1, src2, addr, op.imm as i64, width)
+            let width = width_from_flags(flags);
+            let src1 = fp_or_gpr_reg(rs1 as u8, (flags & PK_FLAG_FP1) != 0);
+            let src2 = fp_or_gpr_reg(rs2 as u8, (flags & PK_FLAG_FP2) != 0);
+            let addr = reg_from_flat_slot(rs3 as u8);
+            exec_store_pair_bus(cpu, env.bus, src1, src2, addr, imm as i64, width)
                 .map_err(|m| make_fault(cpu, op_idx, m))?;
             Ok(None)
         }
         PK_EXT => {
-            let orig_idx = op.aux as usize;
+            let orig_idx = op_idx;
             let orig = block.ir.ops[orig_idx];
-            match exec_op_bus(cpu, bus, orig) {
+            match exec_op_bus(cpu, env.bus, orig) {
                 Ok(OpControl::Continue) => Ok(None),
                 Ok(OpControl::HleReturn(ret_pc)) => Ok(Some(ret_pc)),
                 Ok(OpControl::Syscall(imm)) => Err(make_fault(
@@ -5780,15 +5960,26 @@ fn exec_packed_rare_bus<B: IrMemBus>(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn exec_packed_slow_load_bus<B: IrMemBus>(
     cpu: &mut IrCpuState,
-    bus: &mut B,
-    arena: FlatArenaView,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    env: &mut PackedBusEnv<'_, B>,
     block: &CachedBlock,
-    op_idx: usize,
-    op: PackedOp,
+    op: &PackedOp,
     ea: u64,
 ) -> Result<(), IrBusFault> {
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
+    let hdr = op.hdr;
+    let flags = PackedOp::hdr_flags(hdr);
+    let rd = PackedOp::hdr_rd(hdr);
+    let op_idx = PackedOp::hdr_aux(hdr) as usize;
     let make_fault = |cpu: &mut IrCpuState, message: String| {
         let (fault_pc, insns_before) = block.ir.fault_info_for_op(op_idx);
         cpu.pc = fault_pc;
@@ -5799,8 +5990,8 @@ fn exec_packed_slow_load_bus<B: IrMemBus>(
             message,
         }
     };
-    let width = width_from_flags(op.flags);
-    if (op.flags & PK_FLAG_FP1) != 0 {
+    let width = width_from_flags(flags);
+    if (flags & PK_FLAG_FP1) != 0 {
         let fast = match width {
             Width::W64 => arena.read_u64(ea).map(|x| x as u128),
             Width::W32 => arena.read_u32(ea).map(|x| x as u128),
@@ -5811,15 +6002,15 @@ fn exec_packed_slow_load_bus<B: IrMemBus>(
         let v = match fast {
             Some(v) => v,
             None => match width {
-                Width::W8 => bus.read_u8(ea).map(|x| x as u128),
-                Width::W16 => bus.read_u16(ea).map(|x| x as u128),
-                Width::W32 => bus.read_u32(ea).map(|x| x as u128),
-                Width::W64 => bus.read_u64(ea).map(|x| x as u128),
-                Width::W128 => bus.read_u128(ea),
+                Width::W8 => env.bus.read_u8(ea).map(|x| x as u128),
+                Width::W16 => env.bus.read_u16(ea).map(|x| x as u128),
+                Width::W32 => env.bus.read_u32(ea).map(|x| x as u128),
+                Width::W64 => env.bus.read_u64(ea).map(|x| x as u128),
+                Width::W128 => env.bus.read_u128(ea),
             }
             .map_err(|m| make_fault(cpu, m))?,
         };
-        cpu.vec[op.rd as usize] = v;
+        cpu.vec[rd] = v;
     } else {
         let fast = match width {
             Width::W64 => arena.read_u64(ea),
@@ -5830,11 +6021,11 @@ fn exec_packed_slow_load_bus<B: IrMemBus>(
         };
         let v = match fast {
             Some(v) => v,
-            None => bus_read_u64(bus, ea, width).map_err(|m| make_fault(cpu, m))?,
+            None => bus_read_u64(env.bus, ea, width).map_err(|m| make_fault(cpu, m))?,
         };
         let regs = cpu.flat_regs_mut();
-        if op.rd != ZERO_SLOT {
-            regs[op.rd as usize] = v;
+        if rd != ZERO_SLOT as usize {
+            regs[rd] = v;
         }
     }
     Ok(())
@@ -5842,15 +6033,26 @@ fn exec_packed_slow_load_bus<B: IrMemBus>(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn exec_packed_slow_store_bus<B: IrMemBus>(
     cpu: &mut IrCpuState,
-    bus: &mut B,
-    arena: FlatArenaView,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    env: &mut PackedBusEnv<'_, B>,
     block: &CachedBlock,
-    op_idx: usize,
-    op: PackedOp,
+    op: &PackedOp,
     ea: u64,
 ) -> Result<(), IrBusFault> {
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
+    let hdr = op.hdr;
+    let flags = PackedOp::hdr_flags(hdr);
+    let rs1 = PackedOp::hdr_rs1(hdr);
+    let op_idx = PackedOp::hdr_aux(hdr) as usize;
     let make_fault = |cpu: &mut IrCpuState, message: String| {
         let (fault_pc, insns_before) = block.ir.fault_info_for_op(op_idx);
         cpu.pc = fault_pc;
@@ -5861,9 +6063,9 @@ fn exec_packed_slow_store_bus<B: IrMemBus>(
             message,
         }
     };
-    let width = width_from_flags(op.flags);
-    if (op.flags & PK_FLAG_FP1) != 0 {
-        let v = cpu.vec[op.rs1 as usize];
+    let width = width_from_flags(flags);
+    if (flags & PK_FLAG_FP1) != 0 {
+        let v = cpu.vec[rs1];
         let hit = match width {
             Width::W64 => arena.write_u64(ea, v as u64),
             Width::W32 => arena.write_u32(ea, v as u32),
@@ -5873,16 +6075,16 @@ fn exec_packed_slow_store_bus<B: IrMemBus>(
         };
         if !hit {
             match width {
-                Width::W8 => bus.write_u8(ea, v as u8),
-                Width::W16 => bus.write_u16(ea, v as u16),
-                Width::W32 => bus.write_u32(ea, v as u32),
-                Width::W64 => bus.write_u64(ea, v as u64),
-                Width::W128 => bus.write_u128(ea, v),
+                Width::W8 => env.bus.write_u8(ea, v as u8),
+                Width::W16 => env.bus.write_u16(ea, v as u16),
+                Width::W32 => env.bus.write_u32(ea, v as u32),
+                Width::W64 => env.bus.write_u64(ea, v as u64),
+                Width::W128 => env.bus.write_u128(ea, v),
             }
             .map_err(|m| make_fault(cpu, m))?;
         }
     } else {
-        let v = cpu.flat_regs()[op.rs1 as usize];
+        let v = cpu.flat_regs()[rs1];
         let hit = match width {
             Width::W64 => arena.write_u64(ea, v),
             Width::W32 => arena.write_u32(ea, v as u32),
@@ -5891,20 +6093,21 @@ fn exec_packed_slow_store_bus<B: IrMemBus>(
             Width::W128 => arena.write_u128(ea, v as u128),
         };
         if !hit {
-            bus_write_u64(bus, ea, v, width).map_err(|m| make_fault(cpu, m))?;
+            bus_write_u64(env.bus, ea, v, width).map_err(|m| make_fault(cpu, m))?;
         }
     }
     Ok(())
 }
 
-#[inline(always)]
-fn exec_packed_block_bus<B: IrMemBus>(
+#[cold]
+#[inline(never)]
+fn exec_unpacked_block_bus<B: IrMemBus>(
     cpu: &mut IrCpuState,
-    bus: &mut B,
-    arena: FlatArenaView,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
     block: &CachedBlock,
-    hle_stats: Option<&BclHleStats>,
-    allow_hle: bool,
+    env: &mut PackedBusEnv<'_, B>,
 ) -> Result<Option<u64>, IrBusFault> {
     let make_fault = |cpu: &mut IrCpuState, op_idx: usize, message: String| {
         let (fault_pc, insns_before) = block.ir.fault_info_for_op(op_idx);
@@ -5916,127 +6119,150 @@ fn exec_packed_block_bus<B: IrMemBus>(
             message,
         }
     };
-
-    if block.packed.is_empty() && !block.ir.ops.is_empty() {
-        if allow_hle {
-            if let Some(entry) = block.hle {
-                let view = FlatMemView::from_raw_with_sparse(
-                    arena.mem_base as *const u8,
-                    arena.perm_base,
-                    arena.arena_size,
-                    bus.hle_sparse_read(),
-                );
-                if let HleResult::Handled { ret_pc } =
-                    dispatch_bcl_hle(entry, &mut cpu.gpr, view, hle_stats)
-                {
-                    return Ok(Some(ret_pc));
-                }
+    if env.allow_hle {
+        if let Some(entry) = block.hle {
+            let view = FlatMemView::from_raw_with_sparse(
+                mem_base as *const u8,
+                perm_base,
+                arena_size,
+                env.bus.hle_sparse_read(),
+            );
+            if let HleResult::Handled { ret_pc } =
+                dispatch_bcl_hle(entry, &mut cpu.gpr, view, env.hle_stats)
+            {
+                return Ok(Some(ret_pc));
             }
         }
-        for (op_idx, &op) in block.ir.ops.iter().enumerate() {
-            match exec_op_bus(cpu, bus, op) {
-                Ok(OpControl::Continue) => {}
-                Ok(OpControl::HleReturn(ret_pc)) => return Ok(Some(ret_pc)),
-                Ok(OpControl::Syscall(imm)) => {
-                    return Err(make_fault(
-                        cpu,
-                        op_idx,
-                        format!("Syscall({imm:#x}) not supported on IrMemBus"),
-                    ));
-                }
-                Ok(OpControl::HostCall(target)) => {
-                    return Err(make_fault(
-                        cpu,
-                        op_idx,
-                        format!("HostCall({target:#x}) not supported on IrMemBus"),
-                    ));
-                }
-                Ok(OpControl::Trap(code)) => {
-                    return Err(make_fault(
-                        cpu,
-                        op_idx,
-                        format!("Trap({code:#x}) not supported on IrMemBus"),
-                    ));
-                }
-                Err(msg) => return Err(make_fault(cpu, op_idx, msg)),
+    }
+    for (op_idx, &op) in block.ir.ops.iter().enumerate() {
+        match exec_op_bus(cpu, env.bus, op) {
+            Ok(OpControl::Continue) => {}
+            Ok(OpControl::HleReturn(ret_pc)) => return Ok(Some(ret_pc)),
+            Ok(OpControl::Syscall(imm)) => {
+                return Err(make_fault(
+                    cpu,
+                    op_idx,
+                    format!("Syscall({imm:#x}) not supported on IrMemBus"),
+                ));
             }
+            Ok(OpControl::HostCall(target)) => {
+                return Err(make_fault(
+                    cpu,
+                    op_idx,
+                    format!("HostCall({target:#x}) not supported on IrMemBus"),
+                ));
+            }
+            Ok(OpControl::Trap(code)) => {
+                return Err(make_fault(
+                    cpu,
+                    op_idx,
+                    format!("Trap({code:#x}) not supported on IrMemBus"),
+                ));
+            }
+            Err(msg) => return Err(make_fault(cpu, op_idx, msg)),
+        }
+    }
+    Ok(None)
+}
+
+#[inline(never)]
+fn exec_packed_block_bus<B: IrMemBus>(
+    cpu: &mut IrCpuState,
+    mem_base: *mut u8,
+    perm_base: *const u8,
+    arena_size: u64,
+    block: &CachedBlock,
+    env: &mut PackedBusEnv<'_, B>,
+) -> Result<Option<u64>, IrBusFault> {
+    if block.packed.is_empty() {
+        if !block.ir.ops.is_empty() {
+            return exec_unpacked_block_bus(cpu, mem_base, perm_base, arena_size, block, env);
         }
         return Ok(None);
     }
 
+    let arena = FlatArenaView {
+        mem_base,
+        perm_base,
+        arena_size,
+    };
     let mut nzcv = cpu.nzcv;
     let mut has_exclusive = cpu.exclusive_addr.is_some();
     let mut regs = cpu.flat_regs_mut().as_mut_ptr();
 
-    for &op in block.packed.iter() {
-        let orig_idx = op.aux as usize;
-        match op.op {
+    for op in block.packed.iter() {
+        let hdr = op.hdr;
+        let imm = op.imm;
+        match PackedOp::hdr_op(hdr) {
             PK_NOP => {}
             PK_MOV_IMM => unsafe {
-                *regs.add(op.rd as usize) = op.imm;
+                *regs.add(PackedOp::hdr_rd(hdr)) = imm;
             },
             PK_MOV_REG => unsafe {
-                let v = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_ADD64 => unsafe {
-                *regs.add(op.rd as usize) =
-                    (*regs.add(op.rs1 as usize)).wrapping_add(*regs.add(op.rs2 as usize));
+                *regs.add(PackedOp::hdr_rd(hdr)) = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_add(*regs.add(PackedOp::hdr_rs2(hdr)));
             },
             PK_ADD_IMM64 => unsafe {
-                *regs.add(op.rd as usize) = (*regs.add(op.rs1 as usize)).wrapping_add(op.imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm);
             },
             PK_SUB64 => unsafe {
-                *regs.add(op.rd as usize) =
-                    (*regs.add(op.rs1 as usize)).wrapping_sub(*regs.add(op.rs2 as usize));
+                *regs.add(PackedOp::hdr_rd(hdr)) = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_sub(*regs.add(PackedOp::hdr_rs2(hdr)));
             },
             PK_SUB_IMM64 => unsafe {
-                *regs.add(op.rd as usize) = (*regs.add(op.rs1 as usize)).wrapping_sub(op.imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_sub(imm);
             },
             PK_SUBS_IMM64 => unsafe {
-                let (res, f) = sub_flags64(*regs.add(op.rs1 as usize), op.imm);
+                let (res, f) = sub_flags64(*regs.add(PackedOp::hdr_rs1(hdr)), imm);
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
             },
             PK_XOR64 => unsafe {
-                *regs.add(op.rd as usize) = *regs.add(op.rs1 as usize) ^ *regs.add(op.rs2 as usize);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    *regs.add(PackedOp::hdr_rs1(hdr)) ^ *regs.add(PackedOp::hdr_rs2(hdr));
             },
             PK_AND64 => unsafe {
-                *regs.add(op.rd as usize) = *regs.add(op.rs1 as usize) & *regs.add(op.rs2 as usize);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    *regs.add(PackedOp::hdr_rs1(hdr)) & *regs.add(PackedOp::hdr_rs2(hdr));
             },
             PK_OR64 => unsafe {
-                *regs.add(op.rd as usize) = *regs.add(op.rs1 as usize) | *regs.add(op.rs2 as usize);
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    *regs.add(PackedOp::hdr_rs1(hdr)) | *regs.add(PackedOp::hdr_rs2(hdr));
             },
             PK_LOAD64 => {
-                let ea = unsafe { (*regs.add(op.rs1 as usize)).wrapping_add(op.imm) };
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm) };
                 if let Some(v) = arena.read_u64(ea) {
                     unsafe {
-                        *regs.add(op.rd as usize) = v;
+                        *regs.add(PackedOp::hdr_rd(hdr)) = v;
                     }
                 } else {
-                    match bus.read_u64(ea) {
-                        Ok(v) => unsafe {
-                            *regs.add(op.rd as usize) = v;
-                        },
-                        Err(m) => {
-                            cpu.nzcv = nzcv;
-                            return Err(make_fault(cpu, orig_idx, m));
-                        }
-                    }
+                    cpu.nzcv = nzcv;
+                    exec_packed_slow_load_bus(
+                        cpu, mem_base, perm_base, arena_size, env, block, op, ea,
+                    )?;
+                    regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_STORE64 => {
-                let ea = unsafe { (*regs.add(op.rs2 as usize)).wrapping_add(op.imm) };
-                let v = unsafe { *regs.add(op.rs1 as usize) };
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs2(hdr))).wrapping_add(imm) };
+                let v = unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) };
                 if !arena.write_u64(ea, v) {
-                    if let Err(m) = bus.write_u64(ea, v) {
-                        cpu.nzcv = nzcv;
-                        return Err(make_fault(cpu, orig_idx, m));
-                    }
+                    cpu.nzcv = nzcv;
+                    exec_packed_slow_store_bus(
+                        cpu, mem_base, perm_base, arena_size, env, block, op, ea,
+                    )?;
+                    regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
                 if has_exclusive {
                     if cpu.exclusive_addr == Some(ea) {
@@ -6047,32 +6273,38 @@ fn exec_packed_block_bus<B: IrMemBus>(
                 }
             }
             PK_ADD => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_add(*regs.add(op.rs2 as usize));
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_add(*regs.add(PackedOp::hdr_rs2(hdr)));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_ADD_IMM => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_add(op.imm);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_SUB => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_sub(*regs.add(op.rs2 as usize));
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_sub(*regs.add(PackedOp::hdr_rs2(hdr)));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_SUB_IMM => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_sub(op.imm);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_sub(imm);
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
@@ -6080,208 +6312,226 @@ fn exec_packed_block_bus<B: IrMemBus>(
             },
             PK_ADDS => unsafe {
                 let (res, f) = add_with_carry(
-                    *regs.add(op.rs1 as usize),
-                    *regs.add(op.rs2 as usize),
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    *regs.add(PackedOp::hdr_rs2(hdr)),
                     0,
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_ADDS_IMM => unsafe {
                 let (res, f) = add_with_carry(
-                    *regs.add(op.rs1 as usize),
-                    op.imm,
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    imm,
                     0,
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_SUBS => unsafe {
                 let (res, f) = sub_flags(
-                    *regs.add(op.rs1 as usize),
-                    *regs.add(op.rs2 as usize),
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    *regs.add(PackedOp::hdr_rs2(hdr)),
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_SUBS_IMM => unsafe {
                 let (res, f) = sub_flags(
-                    *regs.add(op.rs1 as usize),
-                    op.imm,
-                    (op.flags & PK_FLAG_IS64) != 0,
+                    *regs.add(PackedOp::hdr_rs1(hdr)),
+                    imm,
+                    (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0,
                 );
                 nzcv = f;
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_AND => unsafe {
-                let v = *regs.add(op.rs1 as usize) & *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) & *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_AND_IMM => unsafe {
-                let v = *regs.add(op.rs1 as usize) & op.imm;
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) & imm;
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_ANDS => unsafe {
-                let is_64 = (op.flags & PK_FLAG_IS64) != 0;
-                let raw = *regs.add(op.rs1 as usize) & *regs.add(op.rs2 as usize);
+                let is_64 = (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0;
+                let raw = *regs.add(PackedOp::hdr_rs1(hdr)) & *regs.add(PackedOp::hdr_rs2(hdr));
                 let res = if is_64 { raw } else { raw as u32 as u64 };
                 nzcv = logic_flags(res, is_64);
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_ANDS_IMM => unsafe {
-                let is_64 = (op.flags & PK_FLAG_IS64) != 0;
-                let raw = *regs.add(op.rs1 as usize) & op.imm;
+                let is_64 = (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0;
+                let raw = *regs.add(PackedOp::hdr_rs1(hdr)) & imm;
                 let res = if is_64 { raw } else { raw as u32 as u64 };
                 nzcv = logic_flags(res, is_64);
-                *regs.add(op.rd as usize) = res;
+                *regs.add(PackedOp::hdr_rd(hdr)) = res;
                 *regs.add(ZERO_SLOT as usize) = 0;
             },
             PK_OR => unsafe {
-                let v = *regs.add(op.rs1 as usize) | *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) | *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_OR_IMM => unsafe {
-                let v = *regs.add(op.rs1 as usize) | op.imm;
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) | imm;
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_XOR => unsafe {
-                let v = *regs.add(op.rs1 as usize) ^ *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) ^ *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_XOR_IMM => unsafe {
-                let v = *regs.add(op.rs1 as usize) ^ op.imm;
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = *regs.add(PackedOp::hdr_rs1(hdr)) ^ imm;
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_LSL => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                let r = *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                let r = *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     l << (r & 63)
                 } else {
                     ((l as u32) << (r & 31)) as u64
                 };
             },
             PK_LSL_IMM => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
-                    l << (op.imm & 63)
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
+                    l << (imm & 63)
                 } else {
-                    ((l as u32) << (op.imm & 31)) as u64
+                    ((l as u32) << (imm & 31)) as u64
                 };
             },
             PK_LSR => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                let r = *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                let r = *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     l >> (r & 63)
                 } else {
                     ((l as u32) >> (r & 31)) as u64
                 };
             },
             PK_LSR_IMM => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
-                    l >> (op.imm & 63)
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
+                    l >> (imm & 63)
                 } else {
-                    ((l as u32) >> (op.imm & 31)) as u64
+                    ((l as u32) >> (imm & 31)) as u64
                 };
             },
             PK_ASR => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                let r = *regs.add(op.rs2 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                let r = *regs.add(PackedOp::hdr_rs2(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     ((l as i64) >> (r & 63)) as u64
                 } else {
                     (((l as u32 as i32) >> (r & 31)) as u32) as u64
                 };
             },
             PK_ASR_IMM => unsafe {
-                let l = *regs.add(op.rs1 as usize);
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
-                    ((l as i64) >> (op.imm & 63)) as u64
+                let l = *regs.add(PackedOp::hdr_rs1(hdr));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
+                    ((l as i64) >> (imm & 63)) as u64
                 } else {
-                    (((l as u32 as i32) >> (op.imm & 31)) as u32) as u64
+                    (((l as u32 as i32) >> (imm & 31)) as u32) as u64
                 };
             },
             PK_MUL => unsafe {
-                let v = (*regs.add(op.rs1 as usize)).wrapping_mul(*regs.add(op.rs2 as usize));
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                let v = (*regs.add(PackedOp::hdr_rs1(hdr)))
+                    .wrapping_mul(*regs.add(PackedOp::hdr_rs2(hdr)));
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IS64) != 0
+                {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_CSEL => unsafe {
-                let take = eval_cond(nzcv, Cond::from_u8(op.flags));
+                let flags = PackedOp::hdr_flags(hdr);
+                let take = eval_cond(nzcv, Cond::from_u8(flags));
                 let v = if take {
-                    *regs.add(op.rs1 as usize)
+                    *regs.add(PackedOp::hdr_rs1(hdr))
                 } else {
-                    *regs.add(op.rs2 as usize)
+                    *regs.add(PackedOp::hdr_rs2(hdr))
                 };
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (flags & PK_FLAG_IS64) != 0 {
                     v
                 } else {
                     v as u32 as u64
                 };
             },
             PK_CSET => unsafe {
-                *regs.add(op.rd as usize) = u64::from(eval_cond(nzcv, Cond::from_u8(op.flags)));
+                *regs.add(PackedOp::hdr_rd(hdr)) =
+                    u64::from(eval_cond(nzcv, Cond::from_u8(PackedOp::hdr_flags(hdr))));
             },
             PK_SXT => unsafe {
-                let v = *regs.add(op.rs1 as usize);
-                let res = match op.flags & 0x07 {
+                let flags = PackedOp::hdr_flags(hdr);
+                let v = *regs.add(PackedOp::hdr_rs1(hdr));
+                let res = match flags & 0x07 {
                     0 => (v as u8 as i8 as i64) as u64,
                     1 => (v as u16 as i16 as i64) as u64,
                     2 => (v as u32 as i32 as i64) as u64,
                     _ => v,
                 };
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (flags & PK_FLAG_IS64) != 0 {
                     res
                 } else {
                     res as u32 as u64
                 };
             },
             PK_ZXT => unsafe {
-                let v = *regs.add(op.rs1 as usize);
-                let res = match op.flags & 0x07 {
+                let flags = PackedOp::hdr_flags(hdr);
+                let v = *regs.add(PackedOp::hdr_rs1(hdr));
+                let res = match flags & 0x07 {
                     0 => v & 0xFF,
                     1 => v & 0xFFFF,
                     2 => v & 0xFFFF_FFFF,
                     _ => v,
                 };
-                *regs.add(op.rd as usize) = if (op.flags & PK_FLAG_IS64) != 0 {
+                *regs.add(PackedOp::hdr_rd(hdr)) = if (flags & PK_FLAG_IS64) != 0 {
                     res
                 } else {
                     res as u32 as u64
@@ -6291,60 +6541,57 @@ fn exec_packed_block_bus<B: IrMemBus>(
                 exec_packed_bfm(regs, op);
             },
             PK_SET_LAZY_FLAGS => unsafe {
-                let va = *regs.add(op.rs1 as usize);
-                let vb = if (op.flags & PK_FLAG_IMM_B) != 0 {
-                    op.imm
+                let va = *regs.add(PackedOp::hdr_rs1(hdr));
+                let vb = if (PackedOp::hdr_flags(hdr) & PK_FLAG_IMM_B) != 0 {
+                    imm
                 } else {
-                    *regs.add(op.rs2 as usize)
+                    *regs.add(PackedOp::hdr_rs2(hdr))
                 };
-                let vr = *regs.add(op.rs3 as usize);
-                *regs.add(16) = op.rd as u64;
+                let vr = *regs.add(PackedOp::hdr_rs3(hdr));
+                *regs.add(16) = PackedOp::hdr_rd(hdr) as u64;
                 *regs.add(17) = va;
                 *regs.add(18) = vb;
                 *regs.add(19) = vr;
             },
             PK_SET_NZCV => unsafe {
-                nzcv = (*regs.add(op.rs1 as usize) as u32) & 0xF000_0000;
+                nzcv = (*regs.add(PackedOp::hdr_rs1(hdr)) as u32) & 0xF000_0000;
             },
             PK_LOAD => {
-                let ea = unsafe { (*regs.add(op.rs1 as usize)).wrapping_add(op.imm) };
-                if op.flags == Width::W64 as u8 {
-                    if let Some(v) = arena.read_u64(ea) {
-                        unsafe {
-                            *regs.add(op.rd as usize) = v;
-                            *regs.add(ZERO_SLOT as usize) = 0;
-                        }
-                    } else {
-                        match bus.read_u64(ea) {
-                            Ok(v) => unsafe {
-                                *regs.add(op.rd as usize) = v;
-                                *regs.add(ZERO_SLOT as usize) = 0;
-                            },
-                            Err(m) => {
-                                cpu.nzcv = nzcv;
-                                return Err(make_fault(cpu, orig_idx, m));
-                            }
-                        }
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs1(hdr))).wrapping_add(imm) };
+                let hit = match PackedOp::hdr_flags(hdr) {
+                    3 => arena.read_u64(ea),
+                    2 => arena.read_u32(ea).map(|v| v as u64),
+                    1 => arena.read_u16(ea).map(|v| v as u64),
+                    0 => arena.read_u8(ea).map(|v| v as u64),
+                    _ => None,
+                };
+                if let Some(v) = hit {
+                    unsafe {
+                        *regs.add(PackedOp::hdr_rd(hdr)) = v;
+                        *regs.add(ZERO_SLOT as usize) = 0;
                     }
                 } else {
                     cpu.nzcv = nzcv;
-                    exec_packed_slow_load_bus(cpu, bus, arena, block, orig_idx, op, ea)?;
+                    exec_packed_slow_load_bus(
+                        cpu, mem_base, perm_base, arena_size, env, block, op, ea,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
             }
             PK_STORE => {
-                let ea = unsafe { (*regs.add(op.rs2 as usize)).wrapping_add(op.imm) };
-                if op.flags == Width::W64 as u8 {
-                    let v = unsafe { *regs.add(op.rs1 as usize) };
-                    if !arena.write_u64(ea, v) {
-                        if let Err(m) = bus.write_u64(ea, v) {
-                            cpu.nzcv = nzcv;
-                            return Err(make_fault(cpu, orig_idx, m));
-                        }
-                    }
-                } else {
+                let ea = unsafe { (*regs.add(PackedOp::hdr_rs2(hdr))).wrapping_add(imm) };
+                let hit = match PackedOp::hdr_flags(hdr) {
+                    3 => arena.write_u64(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) }),
+                    2 => arena.write_u32(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) } as u32),
+                    1 => arena.write_u16(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) } as u16),
+                    0 => arena.write_u8(ea, unsafe { *regs.add(PackedOp::hdr_rs1(hdr)) } as u8),
+                    _ => false,
+                };
+                if !hit {
                     cpu.nzcv = nzcv;
-                    exec_packed_slow_store_bus(cpu, bus, arena, block, orig_idx, op, ea)?;
+                    exec_packed_slow_store_bus(
+                        cpu, mem_base, perm_base, arena_size, env, block, op, ea,
+                    )?;
                     regs = cpu.flat_regs_mut().as_mut_ptr();
                 }
                 if has_exclusive {
@@ -6358,7 +6605,7 @@ fn exec_packed_block_bus<B: IrMemBus>(
             _ => {
                 cpu.nzcv = nzcv;
                 if let Some(ret_pc) = exec_packed_rare_bus(
-                    cpu, bus, arena, block, orig_idx, op, hle_stats, allow_hle,
+                    cpu, mem_base, perm_base, arena_size, env, block, op,
                 )? {
                     return Ok(Some(ret_pc));
                 }
@@ -6413,6 +6660,11 @@ pub fn exec_chain_on_bus_hle<B: IrMemBus, F: Fn(u64) -> bool>(
 
     let arena = FlatArenaView::from_raw_ptrs(bus.flat_arena_ptrs());
     let hle_stats = Some(cache.hle_stats().as_ref());
+    let mut env = PackedBusEnv {
+        bus,
+        hle_stats,
+        allow_hle: allow_hle_first,
+    };
     let mut cur_ptr: *const CachedBlock = start;
     let mut self_linked = false;
     let mut allow_hle = allow_hle_first;
@@ -6420,18 +6672,28 @@ pub fn exec_chain_on_bus_hle<B: IrMemBus, F: Fn(u64) -> bool>(
 
     loop {
         let block = unsafe { &*cur_ptr };
-        let this_allow_hle = allow_hle;
+        env.allow_hle = allow_hle;
         allow_hle = true;
-        let hle_ret = match exec_packed_block_bus(cpu, bus, arena, block, hle_stats, this_allow_hle)
-        {
-            Ok(ret) => ret,
-            Err(fault) => return ChainStop::Fault(fault),
+        let hle_ret = if !block.packed.is_empty() || !block.ir.ops.is_empty() {
+            match exec_packed_block_bus(
+                cpu,
+                arena.mem_base,
+                arena.perm_base,
+                arena.arena_size,
+                block,
+                &mut env,
+            ) {
+                Ok(ret) => ret,
+                Err(fault) => return ChainStop::Fault(fault),
+            }
+        } else {
+            None
         };
         let (next_pc, slot, insn_count, is_hle_ret) = if let Some(ret_pc) = hle_ret {
             (ret_pc, 2usize, 1u64, true)
         } else {
             let insn_count = block.ir.guest_insns.max(1) as u64;
-            let (next_pc, slot) = match eval_term_bus(cpu, bus, &block.ir) {
+            let (next_pc, slot) = match eval_term_bus(cpu, env.bus, &block.ir) {
                 Ok(pair) => pair,
                 Err(fault) => return ChainStop::Fault(fault),
             };
@@ -6441,7 +6703,7 @@ pub fn exec_chain_on_bus_hle<B: IrMemBus, F: Fn(u64) -> bool>(
         steps = steps.saturating_add(insn_count);
         cpu.pc = next_pc;
 
-        if bus.smc_invalidated() || cache.epoch() != epoch {
+        if env.bus.smc_invalidated() || cache.epoch() != epoch {
             return ChainStop::Miss(next_pc);
         }
         if next_pc == sentinel_pc || is_stop(next_pc) {
@@ -9034,6 +9296,26 @@ mod tests {
     fn packed_op_size_flat_regs_and_full_equivalence() {
         use crate::ir::ops::tmp_reg;
         assert_eq!(std::mem::size_of::<PackedOp>(), 16);
+        assert_eq!(std::mem::align_of::<PackedOp>(), 8);
+        let probe = PackedOp::new(0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x789A, 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(probe.op(), 0xA1);
+        assert_eq!(probe.flags(), 0xB2);
+        assert_eq!(probe.rd(), 0xC3);
+        assert_eq!(probe.rs1(), 0xD4);
+        assert_eq!(probe.rs2(), 0xE5);
+        assert_eq!(probe.rs3(), 0xF6);
+        assert_eq!(probe.aux(), 0x789A);
+        assert_eq!(probe.imm, 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(PackedOp::hdr_op(probe.hdr), 0xA1);
+        assert_eq!(PackedOp::hdr_flags(probe.hdr), 0xB2);
+        assert_eq!(PackedOp::hdr_rd(probe.hdr), 0xC3);
+        assert_eq!(PackedOp::hdr_rs1(probe.hdr), 0xD4);
+        assert_eq!(PackedOp::hdr_rs2(probe.hdr), 0xE5);
+        assert_eq!(PackedOp::hdr_rs3(probe.hdr), 0xF6);
+        assert_eq!(PackedOp::hdr_aux(probe.hdr), 0x789A);
+        let ext_probe = PackedOp::ext(0xBEEF);
+        assert_eq!(ext_probe.op(), PK_EXT);
+        assert_eq!(ext_probe.aux(), 0xBEEF);
 
         let mem_base = 0x10_0000u64;
         let mem = GuestMemory::new();
@@ -9256,7 +9538,7 @@ mod tests {
         let cached_int = CachedBlock::new(int_blk.clone());
         assert!(!cached_int.touches_xmm);
         assert_eq!(cached_int.packed.len(), int_blk.ops.len());
-        assert!(cached_int.packed.iter().any(|p| p.op == PK_EXT));
+        assert!(cached_int.packed.iter().any(|p| p.op() == PK_EXT));
 
         let mut cpu_ref = IrCpuState::new();
         let mut tlb_ref = TlbCache::new();
@@ -9359,7 +9641,7 @@ mod tests {
         };
         let cached_fp = CachedBlock::new(fp_blk.clone());
         assert!(cached_fp.touches_xmm);
-        assert!(cached_fp.packed.iter().all(|p| p.op != PK_EXT));
+        assert!(cached_fp.packed.iter().all(|p| p.op() != PK_EXT));
 
         let mut cpu_fp_ref = IrCpuState::new();
         for &op in &fp_blk.ops {
@@ -9793,10 +10075,10 @@ mod tests {
         assert!(cached
             .packed
             .iter()
-            .any(|p| p.op == PK_SUBS_IMM || p.op == PK_SUBS_IMM64));
-        assert!(cached.packed.iter().any(|p| p.op == PK_AND_IMM));
-        assert!(cached.packed.iter().any(|p| p.op == PK_ANDS_IMM));
-        assert!(cached.packed.iter().any(|p| p.op == PK_LSL_IMM));
+            .any(|p| p.op() == PK_SUBS_IMM || p.op() == PK_SUBS_IMM64));
+        assert!(cached.packed.iter().any(|p| p.op() == PK_AND_IMM));
+        assert!(cached.packed.iter().any(|p| p.op() == PK_ANDS_IMM));
+        assert!(cached.packed.iter().any(|p| p.op() == PK_LSL_IMM));
 
         let mut cpu_ref = IrCpuState::new();
         let mut tlb_ref = TlbCache::new();

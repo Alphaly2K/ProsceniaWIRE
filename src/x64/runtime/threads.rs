@@ -1,7 +1,11 @@
-//! Cooperative guest thread metadata. CPU contexts belong to Process64; no host threads run guest code.
+//! Guest thread metadata unified onto `crate::ir::safepoint` (`SafepointRegistry` +
+//! `VcpuSafepoint`) and a host `Condvar` wakeup hub for 1:1 OS vCPU execution while
+//! preserving deterministic cooperative stepping for single-process `Process64` tests.
 use super::{Cpu64, Memory, Runtime64, PEB, READ, TEB, WRITE};
+use crate::ir::safepoint::{SafepointRegistry, VcpuSafepoint};
 use std::{
     collections::BTreeMap,
+    sync::{Arc, Condvar},
     time::{Duration, Instant},
 };
 mod address;
@@ -74,11 +78,16 @@ pub(super) struct Threads {
     pub next: u64,
     pub stack_size: u64,
     pub enabled: bool,
+    pub safepoints: Arc<SafepointRegistry>,
+    pub sync_cv: Arc<Condvar>,
+    pending_suspend_wait: Option<u64>,
     next_address_wait: u64,
     next_condition_wait: u64,
 }
 impl Threads {
     pub fn new(stack_size: u64) -> Self {
+        let safepoints = Arc::new(SafepointRegistry::new());
+        safepoints.register(Arc::new(VcpuSafepoint::new(1)));
         Self {
             entries: BTreeMap::from([(
                 1,
@@ -103,9 +112,41 @@ impl Threads {
             next: 2,
             stack_size,
             enabled: false,
+            safepoints,
+            sync_cv: Arc::new(Condvar::new()),
+            pending_suspend_wait: None,
             next_address_wait: 0,
             next_condition_wait: 0,
         }
+    }
+    #[inline]
+    pub(super) fn notify_waiters(&self) {
+        self.sync_cv.notify_all();
+    }
+    pub(super) fn register_safepoint(&self, tid: u64, suspended: u32) -> Arc<VcpuSafepoint> {
+        let sp = Arc::new(VcpuSafepoint::new(tid));
+        if suspended > 0 {
+            sp.set_suspend_count(suspended);
+        }
+        self.safepoints.register(Arc::clone(&sp));
+        sp
+    }
+    pub(super) fn sync_safepoint_suspend(&mut self, tid: u64, prev_suspended: u32, is_suspend: bool) {
+        let Some(entry) = self.entries.get(&tid) else {
+            return;
+        };
+        let new_suspended = entry.suspended;
+        let is_live = entry.exit.is_none();
+        self.safepoints.set_suspend_count(tid, new_suspended);
+        if is_suspend && prev_suspended == 0 && tid != self.active && is_live {
+            self.pending_suspend_wait = Some(tid);
+        }
+        if !is_suspend && prev_suspended > 0 && new_suspended == 0 {
+            self.notify_waiters();
+        }
+    }
+    pub(super) fn take_pending_suspend_wait(&mut self) -> Option<u64> {
+        self.pending_suspend_wait.take()
     }
     pub(super) fn teb(&self) -> u64 {
         self.entries[&self.active].teb
@@ -195,6 +236,48 @@ impl Runtime64 {
     pub fn enable_scheduler(&mut self) {
         self.threads.enabled = true;
     }
+    pub fn safepoints(&self) -> Arc<SafepointRegistry> {
+        Arc::clone(&self.threads.safepoints)
+    }
+    pub fn main_safepoint(&self) -> Arc<VcpuSafepoint> {
+        self.threads
+            .safepoints
+            .get(1)
+            .expect("main Win64 thread safepoint is always registered")
+    }
+    pub(crate) fn sync_condvar(&self) -> Arc<Condvar> {
+        Arc::clone(&self.threads.sync_cv)
+    }
+    #[inline]
+    pub(crate) fn notify_sync_waiters(&self) {
+        self.threads.notify_waiters();
+    }
+    pub(crate) fn take_pending_suspend_wait(&mut self) -> Option<u64> {
+        self.threads.take_pending_suspend_wait()
+    }
+    pub(crate) fn live_thread_count(&self) -> usize {
+        self.threads
+            .entries
+            .values()
+            .filter(|t| t.exit.is_none())
+            .count()
+    }
+    pub(crate) fn thread_wait_deadline(&self, id: u64) -> Option<Instant> {
+        let t = self.threads.entries.get(&id)?;
+        match &t.block {
+            Some(Block::Sleep(d)) => Some(*d),
+            Some(Block::SleepEx { deadline, .. })
+            | Some(Block::Address { deadline, .. })
+            | Some(Block::Condition { deadline, .. }) => *deadline,
+            Some(Block::Wait { deadline, .. }) => match (*deadline, self.events.next_timer()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+            _ => None,
+        }
+    }
     pub(crate) fn active_thread(&self) -> u64 {
         self.threads.active
     }
@@ -237,7 +320,8 @@ impl Runtime64 {
         self.user.keyboard.exit64(self.threads.active);
         self.user.mouse_pointer.current.remove(&self.threads.active);
         self.user.events.retain(|m| m.tid != self.threads.active);
-        let t = self.threads.entries.get_mut(&self.threads.active).unwrap();
+        let tid = self.threads.active;
+        let t = self.threads.entries.get_mut(&tid).unwrap();
         t.exit = Some(code);
         t.block = None;
         if let Some((stack, size, tls_blocks)) = t.resources.take() {
@@ -251,6 +335,10 @@ impl Runtime64 {
                 mem.unmap(ptr, span)?;
             }
         }
+        if let Some(sp) = self.threads.safepoints.get(tid) {
+            sp.mark_exited_force(&[0u64; 32]);
+        }
+        self.threads.notify_waiters();
         Ok(())
     }
     pub(crate) fn fls_destructors(&self, mem: &mut Memory) -> Result<Vec<(u64, u64)>, String> {
@@ -505,13 +593,14 @@ impl Runtime64 {
             mem.write_int(args[5], 4, id)?;
         }
         let handle = 0x7fff0000 + id;
+        let initial_suspended = (args[4] & 4 != 0) as u32;
         self.threads.next += 1;
         self.threads.entries.insert(
             id,
             Thread {
                 teb,
                 exit: None,
-                suspended: (args[4] & 4 != 0) as u32,
+                suspended: initial_suspended,
                 block: None,
                 priority: 0,
                 apartment: Default::default(),
@@ -521,6 +610,7 @@ impl Runtime64 {
                 error_mode: self.process_options.error_mode(),
             },
         );
+        self.threads.register_safepoint(id, initial_suspended);
         self.threads.handles.insert(handle, id);
         self.threads.handle_flags.insert(handle, inherit as u32);
         self.threads.pending.push(Spawn {
@@ -529,5 +619,102 @@ impl Runtime64 {
             parameter: args[3],
         });
         Ok(handle)
+    }
+
+    /// Host-initiated guest thread creation (used by `Process64::spawn_vcpu_thread`).
+    /// Allocates guest stack, TEB, static TLS, and registers a `VcpuSafepoint` without
+    /// modifying guest `LastError` or pushing onto the cooperative `pending` queue.
+    pub(crate) fn spawn_host_thread(
+        &mut self,
+        mem: &mut Memory,
+        entry: u64,
+        parameter: u64,
+        suspended: bool,
+    ) -> Result<(u64, Spawn), String> {
+        let size = self
+            .threads
+            .stack_size
+            .max(65536)
+            .checked_add(65535)
+            .map(|s| s / 65536 * 65536)
+            .filter(|s| *s <= 16 * 1024 * 1024)
+            .ok_or("Win64 host vCPU stack size invalid")?;
+        let id = self.threads.next;
+        if id > 64 || self.threads.handles.len() >= 1024 {
+            return Err("Win64 thread capacity exceeded".into());
+        }
+        let stack = 0x7fe000000000 + id * 64 * 1024 * 1024;
+        let teb = 0x7ffc00000000 + id * 65536;
+        let mut tls_blocks = Vec::new();
+        let mut mapped_stack = false;
+        let mut mapped_teb = false;
+        let prepared = (|| -> Result<Cpu64, String> {
+            mem.map(stack, size, READ | WRITE)?;
+            mapped_stack = true;
+            mem.map(teb, 3 * super::PAGE, READ | WRITE)?;
+            mapped_teb = true;
+            Threads::initialize_teb(mem, teb, id, stack, size)?;
+            for n in 0..self.static_tls.len() {
+                let (template, tls_size, alignment) = self.static_tls[n].clone();
+                self.next_alloc = self.next_alloc.div_ceil(alignment) * alignment;
+                let ptr = self.heap_alloc(mem, tls_size)?;
+                if ptr == 0 {
+                    return Err("thread static TLS allocation failed".into());
+                }
+                tls_blocks.push(ptr);
+                mem.write(ptr, &template)?;
+                mem.write_int(teb + 2 * super::PAGE + n as u64 * 8, 8, ptr)?;
+            }
+            let mut cpu = Cpu64::new(entry, stack + size - 160 + 8);
+            cpu.gs_base = teb;
+            cpu.regs[1] = parameter;
+            Ok(cpu)
+        })();
+        let cpu = match prepared {
+            Ok(cpu) => cpu,
+            Err(err) => {
+                for ptr in tls_blocks {
+                    if let Some((_, span)) = self.allocations.remove(&ptr) {
+                        let _ = mem.unmap(ptr, span);
+                    }
+                }
+                if mapped_stack {
+                    let _ = mem.unmap(stack, size);
+                }
+                if mapped_teb {
+                    let _ = mem.unmap(teb, 3 * super::PAGE);
+                }
+                return Err(err);
+            }
+        };
+        let handle = 0x7fff0000 + id;
+        let initial_suspended = suspended as u32;
+        self.threads.next += 1;
+        self.threads.entries.insert(
+            id,
+            Thread {
+                teb,
+                exit: None,
+                suspended: initial_suspended,
+                block: None,
+                priority: 0,
+                apartment: Default::default(),
+                resources: Some((stack, size, tls_blocks)),
+                description: String::new(),
+                apcs: Default::default(),
+                error_mode: self.process_options.error_mode(),
+            },
+        );
+        self.threads.register_safepoint(id, initial_suspended);
+        self.threads.handles.insert(handle, id);
+        self.threads.handle_flags.insert(handle, 0);
+        Ok((
+            id,
+            Spawn {
+                id,
+                cpu,
+                parameter,
+            },
+        ))
     }
 }

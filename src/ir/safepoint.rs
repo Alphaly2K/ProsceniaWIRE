@@ -16,7 +16,7 @@
 //!     zero locks held.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,8 @@ struct ParkState {
     parked: bool,
     exited: bool,
     resume_requested: bool,
+    /// Cooperative Win32-style suspend nesting depth (`SuspendThread` / `ResumeThread`).
+    suspend_count: u32,
     /// Bit `(sig - 1)` is set when signal `sig` (`1..=64`) is pending.
     pending_signals: u64,
     /// Bit `(sig - 1)` is set when signal `sig` (`1..=64`) is blocked.
@@ -75,19 +77,36 @@ fn lowest_deliverable(pending_signals: u64, signal_mask: u64) -> i32 {
     }
 }
 
-/// Per-vCPU safepoint and cooperative POSIX signal-delivery state.
+/// Fast-path `deliverable_signal` value polled by both `IrInterpreter` and the AArch64 JIT:
+/// - `> 0`: lowest unmasked POSIX signal number (`1..=64`).
+/// - `-1`: cooperative Win32-style suspension (`suspend_count > 0`) with no POSIX signal pending.
+/// - `0`: no safepoint interruption pending.
+#[inline]
+fn effective_deliverable(st: &ParkState) -> i32 {
+    let sig = lowest_deliverable(st.pending_signals, st.signal_mask);
+    if sig != 0 {
+        sig
+    } else if st.suspend_count > 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Per-vCPU safepoint and cooperative POSIX/Win32 suspend/signal-delivery state.
 pub struct VcpuSafepoint {
     tid: u64,
-    /// Fast-path cached lowest unmasked pending signal (`0` when no unmasked signal is
-    /// pending). Polled directly by both `IrInterpreter` and the AArch64 JIT without
-    /// acquiring any lock.
+    /// Fast-path cached lowest unmasked pending signal (`> 0`), cooperative suspend
+    /// sentinel (`-1`), or `0` when active. Polled directly by both `IrInterpreter`
+    /// and the AArch64 JIT without acquiring any lock.
     deliverable_signal: AtomicI32,
+    suspend_count: AtomicU32,
     in_safepoint: AtomicBool,
     exited: AtomicBool,
     regs_snapshot: Mutex<[u64; 32]>,
     stack_ptr_snapshot: AtomicU64,
-    /// Leaf lock holding the `Condvar` of any blocking POSIX primitive this vCPU is
-    /// currently parked on so `request_signal` wakes blocked waiters immediately.
+    /// Leaf lock holding the `Condvar` of any blocking POSIX/Win32 primitive this vCPU is
+    /// currently parked on so `request_signal` / `request_suspend` wakes blocked waiters immediately.
     active_wait_cv: Mutex<Option<Arc<Condvar>>>,
     park_mutex: Mutex<ParkState>,
     park_cv: Condvar,
@@ -102,6 +121,7 @@ impl VcpuSafepoint {
         Self {
             tid,
             deliverable_signal: AtomicI32::new(0),
+            suspend_count: AtomicU32::new(0),
             in_safepoint: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             regs_snapshot: Mutex::new([0u64; 32]),
@@ -147,7 +167,7 @@ impl VcpuSafepoint {
                 st.pending_signals &= !bit;
             }
         }
-        let next = lowest_deliverable(st.pending_signals, st.signal_mask);
+        let next = effective_deliverable(&st);
         self.deliverable_signal.store(next, Ordering::Release);
         sig
     }
@@ -178,7 +198,7 @@ impl VcpuSafepoint {
                     SigMaskOp::SetMask => st.signal_mask = bits,
                 }
             }
-            let deliv = lowest_deliverable(st.pending_signals, st.signal_mask);
+            let deliv = effective_deliverable(&st);
             self.deliverable_signal.store(deliv, Ordering::Release);
             if deliv != 0 {
                 self.park_cv.notify_all();
@@ -199,6 +219,121 @@ impl VcpuSafepoint {
     #[inline]
     pub fn is_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn suspend_count(&self) -> u32 {
+        self.suspend_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_suspended(&self) -> bool {
+        self.suspend_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Increment the cooperative Win32-style suspend count and wake the vCPU out of
+    /// active execution (via `deliverable_signal = -1`) or blocking waits.
+    /// Returns `Some(previous_count)` or `None` if the vCPU has already exited.
+    pub fn request_suspend(&self) -> Option<u32> {
+        let prev = {
+            let mut st = self.park_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if st.exited {
+                return None;
+            }
+            let prev = st.suspend_count;
+            st.suspend_count = prev.saturating_add(1);
+            self.suspend_count.store(st.suspend_count, Ordering::Release);
+            self.deliverable_signal
+                .store(effective_deliverable(&st), Ordering::Release);
+            self.park_cv.notify_all();
+            prev
+        };
+        self.wake_active_waiter();
+        Some(prev)
+    }
+
+    /// Decrement the cooperative Win32-style suspend count, waking `park_while_suspended`
+    /// once the count reaches zero. Returns `Some(previous_count)` or `None` if exited.
+    pub fn release_suspend(&self) -> Option<u32> {
+        let (prev, wake) = {
+            let mut st = self.park_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if st.exited {
+                return None;
+            }
+            let prev = st.suspend_count;
+            st.suspend_count = prev.saturating_sub(1);
+            self.suspend_count.store(st.suspend_count, Ordering::Release);
+            self.deliverable_signal
+                .store(effective_deliverable(&st), Ordering::Release);
+            self.park_cv.notify_all();
+            (prev, prev > 0 && st.suspend_count == 0)
+        };
+        if wake {
+            self.wake_active_waiter();
+        }
+        Some(prev)
+    }
+
+    /// Synchronize the cooperative suspend count directly (e.g. from Win32 `SuspendThread` /
+    /// `ResumeThread` / `CREATE_SUSPENDED`). Returns `false` if the vCPU has already exited.
+    pub fn set_suspend_count(&self, count: u32) -> bool {
+        let should_wake = {
+            let mut st = self.park_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if st.exited {
+                return false;
+            }
+            let prev = st.suspend_count;
+            st.suspend_count = count;
+            self.suspend_count.store(count, Ordering::Release);
+            self.deliverable_signal
+                .store(effective_deliverable(&st), Ordering::Release);
+            self.park_cv.notify_all();
+            (prev == 0 && count > 0) || (prev > 0 && count == 0)
+        };
+        if should_wake {
+            self.wake_active_waiter();
+        }
+        true
+    }
+
+    /// Park this vCPU in a cooperative safepoint while `suspend_count > 0`, returning `true`
+    /// if resumed normally or `false` if woken by process `shutdown`.
+    pub fn park_while_suspended(&self, regs: &[u64; 32], shutdown: &AtomicBool) -> bool {
+        self.snapshot_regs(regs);
+        let mut st = self.park_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if st.suspend_count == 0 || shutdown.load(Ordering::Acquire) {
+            return !shutdown.load(Ordering::Acquire);
+        }
+        let was_in = st.parked;
+        self.in_safepoint.store(true, Ordering::Release);
+        st.parked = true;
+        self.park_cv.notify_all();
+
+        while st.suspend_count > 0 && !shutdown.load(Ordering::Acquire) {
+            st = self.park_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+
+        if !was_in {
+            self.in_safepoint.store(false, Ordering::Release);
+            st.parked = false;
+            self.park_cv.notify_all();
+        }
+        !shutdown.load(Ordering::Acquire)
+    }
+
+    /// Unconditionally transition this vCPU into the exited state (used by Win64 thread
+    /// termination where POSIX signal ack retries do not apply).
+    pub fn mark_exited_force(&self, regs: &[u64; 32]) {
+        self.snapshot_regs(regs);
+        let mut st = self.park_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        st.exited = true;
+        st.parked = true;
+        st.suspend_count = 0;
+        self.suspend_count.store(0, Ordering::Release);
+        self.exited.store(true, Ordering::Release);
+        self.in_safepoint.store(true, Ordering::Release);
+        self.deliverable_signal.store(0, Ordering::Release);
+        self.park_cv.notify_all();
     }
 
     pub fn is_resume_requested(&self) -> bool {
@@ -282,6 +417,8 @@ impl VcpuSafepoint {
         }
         st.exited = true;
         st.parked = true;
+        st.suspend_count = 0;
+        self.suspend_count.store(0, Ordering::Release);
         self.exited.store(true, Ordering::Release);
         self.in_safepoint.store(true, Ordering::Release);
         self.deliverable_signal.store(0, Ordering::Release);
@@ -304,7 +441,7 @@ impl VcpuSafepoint {
             if let Some(bit) = signal_bit(sig) {
                 st.pending_signals |= bit;
             }
-            let deliv = lowest_deliverable(st.pending_signals, st.signal_mask);
+            let deliv = effective_deliverable(&st);
             self.deliverable_signal.store(deliv, Ordering::Release);
             self.park_cv.notify_all();
             deliv != 0
@@ -315,12 +452,14 @@ impl VcpuSafepoint {
         true
     }
 
-    /// Explicitly resume a suspended vCPU (clears pending signals and wakes `sigsuspend`).
+    /// Explicitly resume a suspended vCPU (clears pending signals and suspend count, waking waiters).
     pub fn request_resume(&self) {
         {
             let mut st = self.park_mutex.lock().unwrap_or_else(|e| e.into_inner());
             st.pending_signals = 0;
+            st.suspend_count = 0;
             st.resume_requested = true;
+            self.suspend_count.store(0, Ordering::Release);
             self.deliverable_signal.store(0, Ordering::Release);
             self.park_cv.notify_all();
         }
@@ -565,6 +704,33 @@ impl SafepointRegistry {
         };
         sp.request_resume();
         true
+    }
+
+    /// Cooperatively suspend `tid` (Win32 `SuspendThread` / STW pause) and wait until it
+    /// enters a safepoint or `timeout` elapses. Returns `false` if `tid` is unknown/exited
+    /// or did not reach a safepoint within `timeout`.
+    pub fn suspend_thread(&self, tid: u64, timeout: Duration) -> bool {
+        let Some(sp) = self.get(tid) else {
+            return false;
+        };
+        if sp.request_suspend().is_none() {
+            return false;
+        }
+        sp.wait_for_safepoint(timeout)
+    }
+
+    /// Decrement `tid`'s cooperative suspend count (Win32 `ResumeThread`).
+    pub fn resume_suspended_thread(&self, tid: u64) -> Option<u32> {
+        let sp = self.get(tid)?;
+        sp.release_suspend()
+    }
+
+    /// Set `tid`'s exact cooperative suspend count.
+    pub fn set_suspend_count(&self, tid: u64, count: u32) -> bool {
+        let Some(sp) = self.get(tid) else {
+            return false;
+        };
+        sp.set_suspend_count(count)
     }
 
     pub fn mark_entered_safepoint(&self, tid: u64, regs: &[u64; 32]) {
@@ -818,5 +984,64 @@ mod tests {
             !sp.request_signal(30),
             "signals after mark_exited must return false (ESRCH)"
         );
+    }
+
+    #[test]
+    fn cooperative_suspend_resume_nesting_and_shutdown() {
+        let reg = Arc::new(SafepointRegistry::new());
+        let sp = Arc::new(VcpuSafepoint::new(9));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        reg.register(Arc::clone(&sp));
+
+        let sp_w = Arc::clone(&sp);
+        let sd_w = Arc::clone(&shutdown);
+        let counter = Arc::new(AtomicU64::new(0));
+        let ctr_w = Arc::clone(&counter);
+        let h = std::thread::spawn(move || {
+            let mut regs = [0u64; 32];
+            regs[13] = 0x1337_C0DE;
+            regs[31] = 0x7FE0_0000_1000;
+            while !sd_w.load(Ordering::Acquire) {
+                if sp_w.pending_signal_relaxed() != 0 && sp_w.is_suspended() {
+                    if !sp_w.park_while_suspended(&regs, &sd_w) {
+                        break;
+                    }
+                }
+                ctr_w.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        });
+
+        while counter.load(Ordering::Relaxed) < 10 {
+            std::thread::yield_now();
+        }
+        // Nested suspend (count 0 -> 1 -> 2): worker must stop and remain stopped until count == 0.
+        assert!(reg.suspend_thread(9, Duration::from_secs(2)));
+        assert_eq!(sp.suspend_count(), 1);
+        assert_eq!(sp.load_regs_snapshot()[13], 0x1337_C0DE);
+        assert_eq!(sp.stack_ptr_snapshot(), 0x7FE0_0000_1000);
+        let frozen = counter.load(Ordering::Relaxed);
+        assert_eq!(sp.request_suspend(), Some(1));
+        assert_eq!(sp.suspend_count(), 2);
+
+        // First release drops 2 -> 1: worker MUST remain suspended.
+        assert_eq!(reg.resume_suspended_thread(9), Some(2));
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(counter.load(Ordering::Relaxed), frozen);
+        assert!(sp.is_in_safepoint());
+
+        // Second release drops 1 -> 0: worker resumes making progress.
+        assert_eq!(reg.resume_suspended_thread(9), Some(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while counter.load(Ordering::Relaxed) == frozen && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(counter.load(Ordering::Relaxed) > frozen);
+
+        // Suspend again, then shut down while suspended: must wake immediately without hanging.
+        assert!(reg.suspend_thread(9, Duration::from_secs(2)));
+        shutdown.store(true, Ordering::Release);
+        reg.notify_all();
+        h.join().unwrap();
     }
 }

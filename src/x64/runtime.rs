@@ -50,6 +50,7 @@ pub use trace::{Trace, TraceRecord};
 mod unwind;
 mod user;
 pub use gateways::Gateways;
+pub(crate) use threads::Spawn;
 pub use user::WindowCall;
 pub(crate) enum WindowStep {
     Next(u64, [u64; 4]),
@@ -251,6 +252,9 @@ impl Runtime64 {
         mem.write_int(PARAMS + 0x78, 8, COMMAND_W)?;
         mem.write(COMMAND_A, ansi)?;
         mem.write(COMMAND_W, &wide)?;
+        let threads = threads::Threads::new(stack_size);
+        let mut events = events::Events::default();
+        events.set_notifier(std::sync::Arc::clone(&threads.sync_cv));
         Ok(Self {
             api_inventory: None,
             start: Instant::now(),
@@ -277,7 +281,7 @@ impl Runtime64 {
             gateways: BTreeMap::new().into(),
             static_tls_count: 0,
             static_tls: Vec::new(),
-            threads: threads::Threads::new(stack_size),
+            threads,
             delay_hooks: BTreeMap::new(),
             srw: Default::default(),
             process_options: process_options::ProcessOptions::default(),
@@ -285,7 +289,7 @@ impl Runtime64 {
             api_calls: 0,
             trace_enabled: true,
             trace: Trace::default(),
-            events: events::Events::default(),
+            events,
             pipes: pipes::Pipes::default(),
             files: files::Files::default(),
             mappings: mapping::Mappings::default(),
@@ -295,6 +299,58 @@ impl Runtime64 {
             user: user::User::default(),
             searches: find::Searches::default(),
         })
+    }
+
+    /// Zero-allocation placeholder used exclusively while `Process64` temporarily moves its
+    /// live `Runtime64` into `Arc<Mutex<_>>` during an active 1:1 multicore vCPU session.
+    pub(crate) fn empty_placeholder() -> Self {
+        let threads = threads::Threads::new(PAGE);
+        let mut events = events::Events::default();
+        events.set_notifier(std::sync::Arc::clone(&threads.sync_cv));
+        Self {
+            api_inventory: None,
+            start: Instant::now(),
+            timer_periods: Default::default(),
+            image_base: 0,
+            next_alloc: 0x400000000,
+            allocations: BTreeMap::new(),
+            guest_heap: Default::default(),
+            bstrings: Default::default(),
+            locals: Default::default(),
+            modules: crate::win32::x64::modules::Modules::new(TEB + 0x20000),
+            tokens: token::Tokens::default(),
+            etw: tracing::Providers::default(),
+            function_tables: unwind::FunctionTables::default(),
+            exception_registrations: exception::Registrations::default(),
+            profile: crate::runtime::environment::GuestEnvironment::amd64(),
+            environment: Default::default(),
+            local_memory: local_memory::LocalMemory::default(),
+            task_memory: Default::default(),
+            hstrings: Default::default(),
+            devices: Default::default(),
+            rng: bcrypt::RngProviders::default(),
+            exe_path: String::new(),
+            gateways: BTreeMap::new().into(),
+            static_tls_count: 0,
+            static_tls: Vec::new(),
+            threads,
+            delay_hooks: BTreeMap::new(),
+            srw: Default::default(),
+            process_options: process_options::ProcessOptions::default(),
+            snapshots: snapshot::Snapshots::default(),
+            api_calls: 0,
+            trace_enabled: false,
+            trace: Trace::default(),
+            events,
+            pipes: pipes::Pipes::default(),
+            files: files::Files::default(),
+            mappings: mapping::Mappings::default(),
+            winsock: sockets::Winsock::default(),
+            security: sspi::Security::default(),
+            registry: registry::Registry::default(),
+            user: user::User::default(),
+            searches: find::Searches::default(),
+        }
     }
     pub(crate) fn set_error(&self, mem: &mut Memory, error: u32) -> Result<(), String> {
         self.threads.set_error(mem, error)
@@ -760,8 +816,21 @@ impl Runtime64 {
                 crate::win32::x64::multimedia::call(id, args, mem, &mut self.timer_periods)
             }
             ApiId::ThreadProperty(id) => {
+                use crate::win32::catalog::ThreadPropertyApi;
                 let error_slot = self.teb() + 0x68;
-                self.threads.property_call(mem, id, args, error_slot)
+                let ret = self.threads.property_call(mem, id, args, error_slot)?;
+                if matches!(id, ThreadPropertyApi::Suspend | ThreadPropertyApi::Resume)
+                    && ret != u32::MAX as u64
+                {
+                    if let Ok(tid) = self.threads.id(args[0]) {
+                        self.threads.sync_safepoint_suspend(
+                            tid,
+                            ret as u32,
+                            id == ThreadPropertyApi::Suspend,
+                        );
+                    }
+                }
+                Ok(ret)
             }
             ApiId::Context(id) => {
                 use crate::win32::catalog::ContextApi;
@@ -979,6 +1048,7 @@ impl Runtime64 {
                 } else {
                     self.threads
                         .wake_address(args[0], id == AddressWaitApi::WakeAll);
+                    self.notify_sync_waiters();
                     0
                 }
             }
@@ -1281,7 +1351,12 @@ impl Runtime64 {
                     unreachable!();
                 };
                 match self.thread_control_call(mem, id, args)? {
-                    threads::ThreadControlResult::Value(value) => value,
+                    threads::ThreadControlResult::Value(value) => {
+                        if id == crate::win32::catalog::ThreadControlApi::QueueApc && value != 0 {
+                            self.notify_sync_waiters();
+                        }
+                        value
+                    }
                     threads::ThreadControlResult::Exit(code) => {
                         self.api_calls += 1;
                         self.record(dll, name, args, code as u64);
@@ -1653,7 +1728,16 @@ impl Runtime64 {
                     self.threads.active,
                     last_error,
                 )? {
-                    Outcome::Value(value) => value,
+                    Outcome::Value(value) => {
+                        use crate::win32::catalog::InlineSyncApi as Is;
+                        if matches!(
+                            id,
+                            Is::ReleaseExclusive | Is::ReleaseShared | Is::CompleteOnce
+                        ) {
+                            self.notify_sync_waiters();
+                        }
+                        value
+                    }
                     Outcome::TryFailed => {
                         returned.regs[0] = 0;
                         *cpu = returned;
@@ -1670,16 +1754,19 @@ impl Runtime64 {
                         return Ok(Control::Blocked);
                     }
                     Outcome::SleepCondition => {
-                        match self
+                        let res = self
                             .threads
-                            .sleep_condition(mem, args, &mut self.srw, last_error)?
-                        {
+                            .sleep_condition(mem, args, &mut self.srw, last_error)?;
+                        // Releasing the SRW lock before sleeping may unblock another waiter.
+                        self.notify_sync_waiters();
+                        match res {
                             Some(value) => value,
                             None => return Ok(Control::Blocked),
                         }
                     }
                     Outcome::WakeCondition { pointer, all } => {
                         self.threads.wake_condition(pointer, all);
+                        self.notify_sync_waiters();
                         0
                     }
                 }
@@ -1880,7 +1967,12 @@ impl Runtime64 {
                     unreachable!();
                 };
                 match call(mem, id, args, self.threads.active)? {
-                    Outcome::Value(value) => value,
+                    Outcome::Value(value) => {
+                        if id == crate::win32::catalog::CriticalSectionApi::Leave {
+                            self.notify_sync_waiters();
+                        }
+                        value
+                    }
                     Outcome::TryFailed => {
                         returned.regs[0] = 0;
                         *cpu = returned;
@@ -2252,7 +2344,12 @@ impl Runtime64 {
                     self.threads.active,
                     last_error,
                 )? {
-                    Outcome::Value(value) => value,
+                    Outcome::Value(value) => {
+                        if matches!(id, Is::ReleaseExclusive | Is::ReleaseShared) {
+                            self.notify_sync_waiters();
+                        }
+                        value
+                    }
                     Outcome::TryFailed => {
                         cpu.regs[0] = 0;
                         cpu.regs[4] = rsp;
@@ -2284,7 +2381,12 @@ impl Runtime64 {
                     _ => Cs::Leave,
                 };
                 match call(mem, id, args, self.threads.active)? {
-                    Outcome::Value(value) => value,
+                    Outcome::Value(value) => {
+                        if id == Cs::Leave {
+                            self.notify_sync_waiters();
+                        }
+                        value
+                    }
                     Outcome::TryFailed => {
                         cpu.regs[0] = 0;
                         cpu.regs[4] = rsp;

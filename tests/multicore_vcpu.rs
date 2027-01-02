@@ -2054,3 +2054,577 @@ fn pthread_exit_full_64bit_retval_and_siglongjmp_from_signal_handler() {
     assert!(!main_sp.is_in_safepoint());
     assert_eq!(main_sp.signal_mask(), 0);
 }
+
+// ===========================================================================
+// Win64 x86-64 1:1 OS vCPU Multicore & Unified Safepoint Tests
+// ===========================================================================
+mod win64_x64_multicore {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use wire::ir::jit_arm64::SharedJitCache;
+    use wire::x64::memory::{EXECUTE, READ, WRITE};
+    use wire::x64::process::{Outcome, Process64};
+
+    const PE_BASE: u64 = 0x140000000;
+    const CODE: u64 = 0x2000_0000; // Inside FlatArena (< FLAT_ARENA_SIZE)
+    const WORKER_A: u64 = CODE + 0x1000;
+    const WORKER_B: u64 = CODE + 0x2000;
+    const DATA: u64 = 0x2100_0000; // Inside FlatArena (< FLAT_ARENA_SIZE)
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn minimal_pe64_fixture() -> Vec<u8> {
+        let mut b = vec![0u8; 0x600];
+        let put16 = |buf: &mut [u8], at: usize, n: u16| buf[at..at + 2].copy_from_slice(&n.to_le_bytes());
+        let put32 = |buf: &mut [u8], at: usize, n: u32| buf[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        let put64 = |buf: &mut [u8], at: usize, n: u64| buf[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        b[..2].copy_from_slice(b"MZ");
+        put32(&mut b, 0x3c, 0x80);
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut b, 0x84, 0x8664);
+        put16(&mut b, 0x86, 1);
+        put16(&mut b, 0x94, 0xf0);
+        let opt = 0x98;
+        put16(&mut b, opt, 0x20b);
+        put32(&mut b, opt + 16, 0x1000);
+        put64(&mut b, opt + 24, PE_BASE);
+        put32(&mut b, opt + 32, 0x1000);
+        put32(&mut b, opt + 36, 0x200);
+        put32(&mut b, opt + 56, 0x2000);
+        put32(&mut b, opt + 60, 0x200);
+        put64(&mut b, opt + 72, 0x100000);
+        put64(&mut b, opt + 80, 0x1000);
+        put32(&mut b, opt + 108, 16);
+        let s = opt + 0xf0;
+        b[s..s + 5].copy_from_slice(b".text");
+        put32(&mut b, s + 8, 0x400);
+        put32(&mut b, s + 12, 0x1000);
+        put32(&mut b, s + 16, 0x400);
+        put32(&mut b, s + 20, 0x200);
+        put32(&mut b, s + 36, 0xe0000020);
+        b[0x200] = 0xc3; // ret
+        b
+    }
+
+    fn load_temp_x64_process(tag: &str) -> (Process64, std::path::PathBuf) {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wire-x64-mc-{tag}-{}-{seq}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&path, minimal_pe64_fixture()).unwrap();
+        let mut proc = Process64::load(&path, false).unwrap();
+        proc.enable_multicore_vcpus();
+        proc.memory
+            .map(CODE, 4 * 4096, READ | WRITE | EXECUTE)
+            .unwrap();
+        proc.memory.map(DATA, 4 * 4096, READ | WRITE).unwrap();
+        (proc, path)
+    }
+
+    fn mov_imm64(code: &mut Vec<u8>, reg: u8, value: u64) {
+        code.extend([0x48 | (reg >> 3), 0xb8 | (reg & 7)]);
+        code.extend(value.to_le_bytes());
+    }
+
+    fn call_k32(p: &mut Process64, code: &mut Vec<u8>, name: &str, args: &[u64]) {
+        for (n, &value) in args.iter().enumerate() {
+            if n < 4 {
+                mov_imm64(code, [1, 2, 8, 9][n], value);
+            } else {
+                mov_imm64(code, 0, value);
+                code.extend([0x48, 0x89, 0x44, 0x24, 0x20 + ((n - 4) as u8) * 8]);
+            }
+        }
+        mov_imm64(code, 0, p.runtime.register("kernel32.dll", name));
+        code.extend([0xff, 0xd0]);
+    }
+
+    fn run_x64_parallel_atomic_counter(enable_jit: bool) {
+        let (mut p, path) = load_temp_x64_process(if enable_jit { "atomic-jit" } else { "atomic-nojit" });
+        if enable_jit {
+            assert!(p.set_jit_enabled(true));
+        } else {
+            assert!(!p.set_jit_enabled(false));
+        }
+
+        // DATA layout (all inside FlatArena):
+        //   +0: counter (u64)
+        //   +8: iters (50_000)
+        //  +16: start_event handle
+        //  +24: ready_count (u64)
+        //  +32..+64: thread handles[4]
+        p.memory.write_int(DATA, 8, 0).unwrap();
+        p.memory.write_int(DATA + 8, 8, 50_000).unwrap();
+        p.memory.write_int(DATA + 16, 8, 0).unwrap();
+        p.memory.write_int(DATA + 24, 8, 0).unwrap();
+
+        let gw_wfso = p.runtime.register("kernel32.dll", "WaitForSingleObject");
+        let gw_switch = p.runtime.register("kernel32.dll", "SwitchToThread");
+        let gw_set_ev = p.runtime.register("kernel32.dll", "SetEvent");
+
+        // Worker(rcx = DATA):
+        //   push rbx; sub rsp, 0x20
+        //   mov rbx, rcx
+        //   mov rax, 1; lock xadd [rbx+24], rax
+        //   WaitForSingleObject([rbx+16], INFINITE)
+        //   mov rdx, [rbx+8]
+        //   loop: mov rax, 1; lock xadd [rbx], rax; dec rdx; jnz loop
+        //   xor eax, eax; add rsp, 0x20; pop rbx; ret
+        let mut worker = Vec::new();
+        worker.extend([0x53, 0x48, 0x83, 0xec, 0x20]); // push rbx; sub rsp, 0x20
+        worker.extend([0x48, 0x89, 0xcb]); // mov rbx, rcx
+        mov_imm64(&mut worker, 0, 1);
+        worker.extend([0xf0, 0x48, 0x0f, 0xc1, 0x43, 0x18]); // lock xadd [rbx+24], rax
+        worker.extend([0x48, 0x8b, 0x4b, 0x10]); // mov rcx, [rbx+16]
+        worker.extend([0xba, 0xff, 0xff, 0xff, 0xff]); // mov edx, INFINITE
+        mov_imm64(&mut worker, 0, gw_wfso);
+        worker.extend([0xff, 0xd0]); // call rax
+        worker.extend([0x48, 0x8b, 0x53, 0x08]); // mov rdx, [rbx+8]
+        let loop_start = worker.len();
+        mov_imm64(&mut worker, 0, 1);
+        worker.extend([0xf0, 0x48, 0x0f, 0xc1, 0x03]); // lock xadd [rbx], rax
+        worker.extend([0x48, 0xff, 0xca]); // dec rdx
+        let jnz_rel = (loop_start as isize - (worker.len() as isize + 2)) as i8;
+        worker.extend([0x75, jnz_rel as u8]); // jnz loop_start
+        worker.extend([0x31, 0xc0, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]); // xor eax,eax; add rsp,0x20; pop rbx; ret
+
+        // Main:
+        let mut main = Vec::new();
+        main.extend([0x53, 0x48, 0x83, 0xec, 0x30]); // push rbx; sub rsp, 0x30
+        mov_imm64(&mut main, 3, DATA); // rbx = DATA
+        // CreateEventW(NULL, manual=1, initial=0, NULL) -> [DATA+16]
+        call_k32(&mut p, &mut main, "CreateEventW", &[0, 1, 0, 0]);
+        main.extend([0x48, 0x89, 0x43, 0x10]); // mov [rbx+16], rax
+        // Spawn 4 OS vCPU worker threads
+        for i in 0..4u8 {
+            call_k32(
+                &mut p,
+                &mut main,
+                "CreateThread",
+                &[0, 0, WORKER_A, DATA, 0, 0],
+            );
+            main.extend([0x48, 0x89, 0x43, 0x20 + i * 8]); // mov [rbx+32+i*8], rax
+        }
+        // Wait until all 4 workers increment ready_count to 4
+        let wait_ready = main.len();
+        main.extend([0x48, 0x8b, 0x43, 0x18]); // mov rax, [rbx+24]
+        main.extend([0x48, 0x83, 0xf8, 0x04]); // cmp rax, 4
+        let je_patch = main.len();
+        main.extend([0x74, 0x00]); // je all_ready
+        mov_imm64(&mut main, 0, gw_switch);
+        main.extend([0xff, 0xd0]);
+        let jmp_back = (wait_ready as isize - (main.len() as isize + 2)) as i8;
+        main.extend([0xeb, jmp_back as u8]);
+        let all_ready = main.len();
+        main[je_patch + 1] = (all_ready - (je_patch + 2)) as u8;
+
+        // Release all 4 workers simultaneously via SetEvent
+        main.extend([0x48, 0x8b, 0x4b, 0x10]); // mov rcx, [rbx+16]
+        mov_imm64(&mut main, 0, gw_set_ev);
+        main.extend([0xff, 0xd0]);
+        // WaitForMultipleObjects(4, DATA+32, TRUE, INFINITE)
+        call_k32(
+            &mut p,
+            &mut main,
+            "WaitForMultipleObjects",
+            &[4, DATA + 32, 1, u32::MAX as u64],
+        );
+        // Return counter from [rbx]
+        main.extend([0x48, 0x8b, 0x03]); // mov rax, [rbx]
+        main.extend([0x48, 0x83, 0xc4, 0x30, 0x5b, 0xc3]);
+
+        p.memory.write(CODE, &main).unwrap();
+        p.memory.write(WORKER_A, &worker).unwrap();
+        p.cpu.rip = CODE;
+
+        let out = p.run(50_000_000).unwrap();
+        assert_eq!(out, Outcome::Returned(200_000));
+        assert_eq!(p.memory.read_int(DATA, 8).unwrap(), 200_000);
+        assert_eq!(p.memory.read_int(DATA + 24, 8).unwrap(), 4);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn win64_x64_parallel_vcpus_shared_flat_arena_atomic_counter_nojit() {
+        run_x64_parallel_atomic_counter(false);
+    }
+
+    #[test]
+    fn win64_x64_parallel_vcpus_shared_flat_arena_atomic_counter_jit() {
+        if !SharedJitCache::is_supported() {
+            return;
+        }
+        run_x64_parallel_atomic_counter(true);
+    }
+
+    #[test]
+    fn win64_x64_event_and_semaphore_barrier_multicore() {
+        let (mut p, path) = load_temp_x64_process("barrier");
+        assert!(!p.set_jit_enabled(false));
+
+        // DATA layout:
+        //   +0: before_barrier (u64)
+        //   +8: after_barrier (u64)
+        //  +16: sem_done handle
+        //  +24: ev_go handle
+        //  +32..+64: handles[4]
+        //  +64: before_observed (u64)
+        //  +72: after_observed_pre_go (u64)
+        for off in (0..80).step_by(8) {
+            p.memory.write_int(DATA + off, 8, 0).unwrap();
+        }
+        let gw_rel_sem = p.runtime.register("kernel32.dll", "ReleaseSemaphore");
+        let gw_wfso = p.runtime.register("kernel32.dll", "WaitForSingleObject");
+        let gw_set_ev = p.runtime.register("kernel32.dll", "SetEvent");
+
+        // Worker(rcx = DATA):
+        //   before_barrier++; ReleaseSemaphore(sem_done, 1, 0);
+        //   WaitForSingleObject(ev_go, INFINITE); after_barrier++; ret 0
+        let mut worker = Vec::new();
+        worker.extend([0x53, 0x48, 0x83, 0xec, 0x20]);
+        worker.extend([0x48, 0x89, 0xcb]); // rbx = DATA
+        mov_imm64(&mut worker, 0, 1);
+        worker.extend([0xf0, 0x48, 0x0f, 0xc1, 0x03]); // lock xadd [rbx], rax
+        worker.extend([0x48, 0x8b, 0x4b, 0x10]); // rcx = sem_done
+        mov_imm64(&mut worker, 2, 1); // rdx = 1
+        mov_imm64(&mut worker, 8, 0); // r8 = NULL
+        mov_imm64(&mut worker, 0, gw_rel_sem);
+        worker.extend([0xff, 0xd0]);
+        worker.extend([0x48, 0x8b, 0x4b, 0x18]); // rcx = ev_go
+        worker.extend([0xba, 0xff, 0xff, 0xff, 0xff]); // edx = INFINITE
+        mov_imm64(&mut worker, 0, gw_wfso);
+        worker.extend([0xff, 0xd0]);
+        mov_imm64(&mut worker, 0, 1);
+        worker.extend([0xf0, 0x48, 0x0f, 0xc1, 0x43, 0x08]); // lock xadd [rbx+8], rax
+        worker.extend([0x31, 0xc0, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
+
+        // Main:
+        let mut main = Vec::new();
+        main.extend([0x53, 0x48, 0x83, 0xec, 0x30]);
+        mov_imm64(&mut main, 3, DATA);
+        call_k32(&mut p, &mut main, "CreateSemaphoreW", &[0, 0, 4, 0]);
+        main.extend([0x48, 0x89, 0x43, 0x10]); // [rbx+16] = sem_done
+        call_k32(&mut p, &mut main, "CreateEventW", &[0, 1, 0, 0]);
+        main.extend([0x48, 0x89, 0x43, 0x18]); // [rbx+24] = ev_go
+        for i in 0..4u8 {
+            call_k32(
+                &mut p,
+                &mut main,
+                "CreateThread",
+                &[0, 0, WORKER_A, DATA, 0, 0],
+            );
+            main.extend([0x48, 0x89, 0x43, 0x20 + i * 8]);
+        }
+        // Acquire sem_done 4 times (blocks on host Condvar until all 4 workers reach barrier)
+        for _ in 0..4 {
+            main.extend([0x48, 0x8b, 0x4b, 0x10]);
+            main.extend([0xba, 0xff, 0xff, 0xff, 0xff]);
+            mov_imm64(&mut main, 0, gw_wfso);
+            main.extend([0xff, 0xd0]);
+        }
+        // Snapshot before_barrier and after_barrier BEFORE releasing ev_go
+        main.extend([0x48, 0x8b, 0x03, 0x48, 0x89, 0x43, 0x40]); // [rbx+64] = [rbx]
+        main.extend([0x48, 0x8b, 0x43, 0x08, 0x48, 0x89, 0x43, 0x48]); // [rbx+72] = [rbx+8]
+        // Release all 4 workers via SetEvent(ev_go)
+        main.extend([0x48, 0x8b, 0x4b, 0x18]);
+        mov_imm64(&mut main, 0, gw_set_ev);
+        main.extend([0xff, 0xd0]);
+        // Join all 4 workers via WaitForMultipleObjects
+        call_k32(
+            &mut p,
+            &mut main,
+            "WaitForMultipleObjects",
+            &[4, DATA + 32, 1, u32::MAX as u64],
+        );
+        main.extend([0x48, 0x8b, 0x43, 0x08]); // return after_barrier
+        main.extend([0x48, 0x83, 0xc4, 0x30, 0x5b, 0xc3]);
+
+        p.memory.write(CODE, &main).unwrap();
+        p.memory.write(WORKER_A, &worker).unwrap();
+        p.cpu.rip = CODE;
+
+        let out = p.run(50_000_000).unwrap();
+        assert_eq!(out, Outcome::Returned(4));
+        assert_eq!(p.memory.read_int(DATA + 64, 8).unwrap(), 4);
+        assert_eq!(p.memory.read_int(DATA + 72, 8).unwrap(), 0);
+        assert_eq!(p.memory.read_int(DATA + 8, 8).unwrap(), 4);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn win64_x64_safepoint_suspend_resume_and_get_thread_context() {
+        const SENTINEL_R13: u64 = 0xCAFE_BABE_1234_5678;
+        const CTX_BUF: u64 = DATA + 0x100; // 16-byte aligned Win64 CONTEXT buffer
+        let (mut p, path) = load_temp_x64_process("stw-suspend");
+        assert!(!p.set_jit_enabled(false));
+
+        // DATA layout:
+        //   +0: compute_started (u64)
+        //   +8: compute_counter (u64)
+        //  +16: stop_flag (u64)
+        //  +24: r13_after_resume (u64)
+        //  +32: sleep_started (u64)
+        //  +40: frozen_before_sleep (u64)
+        //  +48: frozen_after_sleep (u64)
+        //  +56: get_ctx_ret (u64)
+        for off in (0..64).step_by(8) {
+            p.memory.write_int(DATA + off, 8, 0).unwrap();
+        }
+        // CONTEXT_CONTROL | CONTEXT_INTEGER = 0x100003
+        p.memory.write(CTX_BUF, &[0u8; 1232]).unwrap();
+        p.memory.write_int(CTX_BUF + 48, 4, 0x100003).unwrap();
+
+        let gw_sleep = p.runtime.register("kernel32.dll", "Sleep");
+        let gw_switch = p.runtime.register("kernel32.dll", "SwitchToThread");
+        let gw_suspend = p.runtime.register("kernel32.dll", "SuspendThread");
+        let gw_resume = p.runtime.register("kernel32.dll", "ResumeThread");
+        let gw_get_ctx = p.runtime.register("kernel32.dll", "GetThreadContext");
+        let gw_wfso = p.runtime.register("kernel32.dll", "WaitForSingleObject");
+
+        // Worker A (compute loop with sentinel in R13):
+        //   push rbx; push r13; sub rsp, 0x28
+        //   mov rbx, rcx; mov r13, SENTINEL_R13
+        //   mov qword [rbx], 1
+        //   loop: mov rax, 1; lock xadd [rbx+8], rax; mov rax, [rbx+16]; test rax, rax; je loop
+        //   mov [rbx+24], r13; mov eax, 42; add rsp, 0x28; pop r13; pop rbx; ret
+        let mut wa = Vec::new();
+        wa.extend([0x53, 0x41, 0x55, 0x48, 0x83, 0xec, 0x28]);
+        wa.extend([0x48, 0x89, 0xcb]); // rbx = DATA
+        mov_imm64(&mut wa, 13, SENTINEL_R13);
+        wa.extend([0x48, 0xc7, 0x43, 0x00, 0x01, 0x00, 0x00, 0x00]); // mov qword [rbx+0], 1
+        let wa_loop = wa.len();
+        mov_imm64(&mut wa, 0, 1);
+        wa.extend([0xf0, 0x48, 0x0f, 0xc1, 0x43, 0x08]); // lock xadd [rbx+8], rax
+        wa.extend([0x48, 0x8b, 0x43, 0x10]); // mov rax, [rbx+16]
+        wa.extend([0x48, 0x85, 0xc0]); // test rax, rax
+        let je_rel = (wa_loop as isize - (wa.len() as isize + 2)) as i8;
+        wa.extend([0x74, je_rel as u8]); // je wa_loop
+        wa.extend([0x4c, 0x89, 0x6b, 0x18]); // mov [rbx+24], r13
+        wa.extend([0xb8, 42, 0, 0, 0]); // mov eax, 42
+        wa.extend([0x48, 0x83, 0xc4, 0x28, 0x41, 0x5d, 0x5b, 0xc3]);
+
+        // Worker B (blocks in Sleep(5000)):
+        let mut wb = Vec::new();
+        wb.extend([0x53, 0x48, 0x83, 0xec, 0x20]);
+        wb.extend([0x48, 0x89, 0xcb]);
+        wb.extend([0x48, 0xc7, 0x43, 0x20, 0x01, 0x00, 0x00, 0x00]); // mov qword [rbx+32], 1
+        mov_imm64(&mut wb, 1, 5000);
+        mov_imm64(&mut wb, 0, gw_sleep);
+        wb.extend([0xff, 0xd0]);
+        wb.extend([0xb8, 99, 0, 0, 0]);
+        wb.extend([0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
+
+        // Main:
+        //   push rbx; push r12; push r13; push r14; sub rsp, 0x38
+        //   (4 pushes = 32B -> rsp ends in 8; sub 0x38 -> ends in 0!)
+        let mut main = Vec::new();
+        main.extend([0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x48, 0x83, 0xec, 0x38]);
+        mov_imm64(&mut main, 3, DATA); // rbx = DATA
+        call_k32(&mut p, &mut main, "CreateThread", &[0, 0, WORKER_A, DATA, 0, 0]);
+        main.extend([0x49, 0x89, 0xc4]); // r12 = hWorkerA
+        call_k32(&mut p, &mut main, "CreateThread", &[0, 0, WORKER_B, DATA, 0, 0]);
+        main.extend([0x49, 0x89, 0xc5]); // r13 = hWorkerB
+
+        // Wait until Worker A has done >= 64 iters AND Worker B has entered Sleep(5000)
+        let wait_start = main.len();
+        main.extend([0x48, 0x8b, 0x43, 0x08]); // rax = compute_counter
+        main.extend([0x48, 0x83, 0xf8, 64]); // cmp rax, 64
+        let jb_not_ready = main.len();
+        main.extend([0x72, 0x00]); // jb yield_wait
+        main.extend([0x48, 0x8b, 0x43, 0x20]); // rax = sleep_started
+        main.extend([0x48, 0x85, 0xc0]); // test rax, rax
+        let jnz_ready = main.len();
+        main.extend([0x75, 0x00]); // jnz ready
+        let yield_wait = main.len();
+        main[jb_not_ready + 1] = (yield_wait - (jb_not_ready + 2)) as u8;
+        mov_imm64(&mut main, 0, gw_switch);
+        main.extend([0xff, 0xd0]);
+        let back_wait = (wait_start as isize - (main.len() as isize + 2)) as i8;
+        main.extend([0xeb, back_wait as u8]);
+        let ready = main.len();
+        main[jnz_ready + 1] = (ready - (jnz_ready + 2)) as u8;
+
+        // Suspend both Worker A (spinning) and Worker B (sleeping in Sleep(5000))!
+        main.extend([0x4c, 0x89, 0xe1]); // mov rcx, r12
+        mov_imm64(&mut main, 0, gw_suspend);
+        main.extend([0xff, 0xd0]);
+        main.extend([0x4c, 0x89, 0xe9]); // mov rcx, r13
+        mov_imm64(&mut main, 0, gw_suspend);
+        main.extend([0xff, 0xd0]);
+
+        // GetThreadContext(hWorkerA, CTX_BUF)
+        main.extend([0x4c, 0x89, 0xe1]); // mov rcx, r12
+        mov_imm64(&mut main, 2, CTX_BUF);
+        mov_imm64(&mut main, 0, gw_get_ctx);
+        main.extend([0xff, 0xd0]);
+        main.extend([0x48, 0x89, 0x43, 0x38]); // [rbx+56] = get_ctx_ret
+
+        // Snapshot counter before and after Sleep(20) to prove Worker A is frozen during STW
+        main.extend([0x48, 0x8b, 0x43, 0x08, 0x48, 0x89, 0x43, 0x28]); // [rbx+40] = counter
+        main.extend([0x49, 0x89, 0xc6]); // r14 = frozen counter
+        mov_imm64(&mut main, 1, 20);
+        mov_imm64(&mut main, 0, gw_sleep);
+        main.extend([0xff, 0xd0]);
+        main.extend([0x48, 0x8b, 0x43, 0x08, 0x48, 0x89, 0x43, 0x30]); // [rbx+48] = counter
+
+        // Resume Worker A and confirm counter advances past r14
+        main.extend([0x4c, 0x89, 0xe1]); // mov rcx, r12
+        mov_imm64(&mut main, 0, gw_resume);
+        main.extend([0xff, 0xd0]);
+        let wait_prog = main.len();
+        main.extend([0x48, 0x8b, 0x43, 0x08]); // rax = counter
+        main.extend([0x4c, 0x39, 0xf0]); // cmp rax, r14
+        let ja_prog = main.len();
+        main.extend([0x77, 0x00]); // ja progressed
+        mov_imm64(&mut main, 0, gw_switch);
+        main.extend([0xff, 0xd0]);
+        let back_prog = (wait_prog as isize - (main.len() as isize + 2)) as i8;
+        main.extend([0xeb, back_prog as u8]);
+        let progressed = main.len();
+        main[ja_prog + 1] = (progressed - (ja_prog + 2)) as u8;
+
+        // Signal stop_flag = 1 and join Worker A
+        main.extend([0x48, 0xc7, 0x43, 0x10, 0x01, 0x00, 0x00, 0x00]);
+        main.extend([0x4c, 0x89, 0xe1]); // mov rcx, r12
+        main.extend([0xba, 0xff, 0xff, 0xff, 0xff]);
+        mov_imm64(&mut main, 0, gw_wfso);
+        main.extend([0xff, 0xd0]);
+
+        // Resume Worker B and return 0 (Process64::run must cleanly interrupt Sleep(5000) and join)
+        main.extend([0x4c, 0x89, 0xe9]); // mov rcx, r13
+        mov_imm64(&mut main, 0, gw_resume);
+        main.extend([0xff, 0xd0]);
+        main.extend([0x31, 0xc0]); // xor eax, eax
+        main.extend([0x48, 0x83, 0xc4, 0x38, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+
+        p.memory.write(CODE, &main).unwrap();
+        p.memory.write(WORKER_A, &wa).unwrap();
+        p.memory.write(WORKER_B, &wb).unwrap();
+        p.cpu.rip = CODE;
+
+        let t0 = Instant::now();
+        let out = p.run(50_000_000).unwrap();
+        assert_eq!(out, Outcome::Returned(0));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "STW suspend + Sleep(5000) shutdown must not stall: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(p.memory.read_int(DATA + 56, 8).unwrap(), 1);
+        let frozen1 = p.memory.read_int(DATA + 40, 8).unwrap();
+        let frozen2 = p.memory.read_int(DATA + 48, 8).unwrap();
+        let final_cnt = p.memory.read_int(DATA + 8, 8).unwrap();
+        assert_eq!(frozen1, frozen2, "Worker A kept mutating memory while suspended!");
+        assert!(final_cnt > frozen2, "Worker A did not resume after ResumeThread!");
+        assert_eq!(
+            p.memory.read_int(CTX_BUF + 224, 8).unwrap(),
+            SENTINEL_R13,
+            "GetThreadContext R13 mismatch"
+        );
+        let captured_rip = p.memory.read_int(CTX_BUF + 248, 8).unwrap();
+        assert!(
+            captured_rip >= WORKER_A && captured_rip < WORKER_A + wa.len() as u64,
+            "GetThreadContext RIP {captured_rip:#x} outside worker A"
+        );
+        assert_eq!(
+            p.memory.read_int(DATA + 24, 8).unwrap(),
+            SENTINEL_R13,
+            "Worker A R13 corrupted across STW"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn win64_x64_host_spawn_vcpu_stw_and_clean_drop_shutdown() {
+        const SENTINEL_R13: u64 = 0x1122_3344_5566_7788;
+        let (mut p, path) = load_temp_x64_process("host-spawn");
+        assert!(!p.set_jit_enabled(false));
+
+        // Worker A: increments [rcx] while [rcx+8] == 0, holds SENTINEL_R13 in r13, exits 0x1234.
+        let mut wa = Vec::new();
+        wa.extend([0x53, 0x41, 0x55]); // push rbx; push r13
+        wa.extend([0x48, 0x89, 0xcb]); // rbx = rcx
+        mov_imm64(&mut wa, 13, SENTINEL_R13);
+        let wa_loop = wa.len();
+        mov_imm64(&mut wa, 0, 1);
+        wa.extend([0xf0, 0x48, 0x0f, 0xc1, 0x03]); // lock xadd [rbx], rax
+        wa.extend([0x48, 0x8b, 0x43, 0x08]); // rax = [rbx+8]
+        wa.extend([0x48, 0x85, 0xc0]);
+        let je_rel = (wa_loop as isize - (wa.len() as isize + 2)) as i8;
+        wa.extend([0x74, je_rel as u8]);
+        wa.extend([0xb8, 0x34, 0x12, 0x00, 0x00]); // mov eax, 0x1234
+        wa.extend([0x41, 0x5d, 0x5b, 0xc3]);
+
+        // Worker B: infinite spin incrementing [rcx] (must shut down cleanly on `drop(p)`!)
+        let mut wb = Vec::new();
+        wb.extend([0x48, 0x89, 0xcb]); // rbx = rcx
+        let wb_loop = wb.len();
+        mov_imm64(&mut wb, 0, 1);
+        wb.extend([0xf0, 0x48, 0x0f, 0xc1, 0x03]);
+        let jmp_rel = (wb_loop as isize - (wb.len() as isize + 2)) as i8;
+        wb.extend([0xeb, jmp_rel as u8]);
+
+        p.memory.write_int(DATA, 8, 0).unwrap();
+        p.memory.write_int(DATA + 8, 8, 0).unwrap();
+        p.memory.write_int(DATA + 64, 8, 0).unwrap();
+        p.memory.write(WORKER_A, &wa).unwrap();
+        p.memory.write(WORKER_B, &wb).unwrap();
+
+        let flat = p.flat_arena().expect("FlatArena active");
+        let sps = p.safepoints();
+
+        let tid1 = p.spawn_vcpu_thread(WORKER_A, DATA).unwrap();
+        let tid2 = p.spawn_vcpu_thread(WORKER_B, DATA + 64).unwrap();
+
+        let read_flat_u64 = |addr: u64| -> u64 {
+            let mut b = [0u8; 8];
+            flat.read_bytes(addr, &mut b).unwrap();
+            u64::from_le_bytes(b)
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (read_flat_u64(DATA) < 100 || read_flat_u64(DATA + 64) < 100)
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(read_flat_u64(DATA) >= 100);
+        assert!(read_flat_u64(DATA + 64) >= 100);
+
+        // Host-driven STW suspend on tid1 while tid2 keeps running in parallel!
+        assert!(sps.suspend_thread(tid1, Duration::from_secs(2)));
+        let frozen_a = read_flat_u64(DATA);
+        let before_b = read_flat_u64(DATA + 64);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(read_flat_u64(DATA), frozen_a, "tid1 must remain frozen during STW");
+        assert!(
+            read_flat_u64(DATA + 64) > before_b,
+            "tid2 must keep running in parallel while tid1 is suspended"
+        );
+        let ctx1 = p.vcpu_context(tid1).expect("tid1 paused context");
+        assert_eq!(ctx1.regs[13], SENTINEL_R13);
+
+        // Resume tid1, confirm progress, stop & join tid1 cleanly
+        assert_eq!(sps.resume_suspended_thread(tid1), Some(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while read_flat_u64(DATA) == frozen_a && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(read_flat_u64(DATA) > frozen_a);
+        p.write_shared_guest(DATA + 8, &1u64.to_le_bytes()).unwrap();
+        assert_eq!(p.join_vcpu_thread(tid1).unwrap(), 0x1234);
+
+        // Drop Process64 while tid2 is STILL in an infinite loop: must shut down cleanly & fast!
+        let drop_start = Instant::now();
+        drop(p);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "dropping Process64 with live spinning OS vCPU hung: {:?}",
+            drop_start.elapsed()
+        );
+        assert!(sps.get(tid2).unwrap().is_exited());
+        let _ = std::fs::remove_file(path);
+    }
+}

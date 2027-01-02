@@ -903,16 +903,23 @@ pub const PK_BCL_HLE: u8 = 254;
 pub const PK_EXT: u8 = 255;
 
 /// Compact 16-byte flat-indexed `WireIR` instruction.
+///
+/// Stored as two `u64` words (`hdr` + `imm`) so LLVM loads each instruction directly
+/// into two GPRs (`ldp`) and extracts sub-fields via register shifts/masks (`ubfx`/`and`),
+/// avoiding ARM64 `ldr q0` -> `str q0, [sp]` -> `ldrb [sp]` store-to-load forwarding stalls.
+///
+/// Bit layout of `hdr` (little-endian byte-aligned):
+/// - `[0..8)`   `op: u8`
+/// - `[8..16)`  `flags: u8`
+/// - `[16..24)` `rd: u8`
+/// - `[24..32)` `rs1: u8`
+/// - `[32..40)` `rs2: u8`
+/// - `[40..48)` `rs3: u8`
+/// - `[48..64)` `aux: u16`
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PackedOp {
-    pub op: u8,
-    pub flags: u8,
-    pub rd: u8,
-    pub rs1: u8,
-    pub rs2: u8,
-    pub rs3: u8,
-    pub aux: u16,
+    pub hdr: u64,
     pub imm: u64,
 }
 
@@ -920,6 +927,7 @@ const _: () = assert!(std::mem::size_of::<PackedOp>() == 16);
 
 impl PackedOp {
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         op: u8,
         flags: u8,
@@ -930,20 +938,88 @@ impl PackedOp {
         aux: u16,
         imm: u64,
     ) -> Self {
-        Self {
-            op,
-            flags,
-            rd,
-            rs1,
-            rs2,
-            rs3,
-            aux,
-            imm,
-        }
+        let hdr = (op as u64)
+            | ((flags as u64) << 8)
+            | ((rd as u64) << 16)
+            | ((rs1 as u64) << 24)
+            | ((rs2 as u64) << 32)
+            | ((rs3 as u64) << 40)
+            | ((aux as u64) << 48);
+        Self { hdr, imm }
     }
 
     #[inline(always)]
     pub const fn ext(orig_idx: u16) -> Self {
         Self::new(PK_EXT, 0, 0, 0, 0, 0, orig_idx, 0)
+    }
+
+    #[inline(always)]
+    pub const fn op(&self) -> u8 {
+        Self::hdr_op(self.hdr)
+    }
+
+    #[inline(always)]
+    pub const fn flags(&self) -> u8 {
+        Self::hdr_flags(self.hdr)
+    }
+
+    #[inline(always)]
+    pub const fn rd(&self) -> u8 {
+        (self.hdr >> 16) as u8
+    }
+
+    #[inline(always)]
+    pub const fn rs1(&self) -> u8 {
+        (self.hdr >> 24) as u8
+    }
+
+    #[inline(always)]
+    pub const fn rs2(&self) -> u8 {
+        (self.hdr >> 32) as u8
+    }
+
+    #[inline(always)]
+    pub const fn rs3(&self) -> u8 {
+        (self.hdr >> 40) as u8
+    }
+
+    #[inline(always)]
+    pub const fn aux(&self) -> u16 {
+        Self::hdr_aux(self.hdr)
+    }
+
+    #[inline(always)]
+    pub const fn hdr_op(hdr: u64) -> u8 {
+        hdr as u8
+    }
+
+    #[inline(always)]
+    pub const fn hdr_flags(hdr: u64) -> u8 {
+        (hdr >> 8) as u8
+    }
+
+    #[inline(always)]
+    pub const fn hdr_rd(hdr: u64) -> usize {
+        ((hdr >> 16) & 0xFF) as usize
+    }
+
+    #[inline(always)]
+    pub const fn hdr_rs1(hdr: u64) -> usize {
+        ((hdr >> 24) & 0xFF) as usize
+    }
+
+    #[inline(always)]
+    pub const fn hdr_rs2(hdr: u64) -> usize {
+        ((hdr >> 32) & 0xFF) as usize
+    }
+
+    #[inline(always)]
+    pub const fn hdr_rs3(hdr: u64) -> usize {
+        ((hdr >> 40) & 0xFF) as usize
+    }
+
+    #[inline(always)]
+    pub const fn hdr_aux(hdr: u64) -> u16 {
+        (hdr >> 48) as u16
     }
 }
