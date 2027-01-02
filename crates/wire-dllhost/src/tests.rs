@@ -1,7 +1,11 @@
 use super::*;
-use std::ffi::{c_void, CString};
+use crate::backend::HostBackend;
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::c_char;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use wire::abi::{WireGuestArch, WireVal, WireValKind};
+use wire::arm64::{Arm64AbiKind, Arm64Process};
 
 /// Builds a minimal valid PE32+ x86-64 DLL with a `.text` section and `.rdata` export table.
 /// `exports` is a list of `(name, offset_in_text)`.
@@ -759,4 +763,378 @@ fn external_gameassembly_il2cpp_smoke() {
         wire_dllhost_free(host, g_data_dir);
         wire_dllhost_destroy(host);
     }
+}
+
+#[test]
+fn c_abi_bcl_hle_register_and_stats() {
+    use wire::ir::bcl_hle::{
+        WIRE_HLE_NONE, WIRE_HLE_STR_GET_CHARS, WIRE_HLE_STR_INDEX_OF_VALUE_SC,
+    };
+
+    // Synthetic ARM64 function returning sentinel 0x5555 on guest fallback:
+    //   +0x00: movz w0, #0x5555; ret
+    let code = vec![0x528A_AAA0u32, 0xD65F_03C0u32];
+    let (proc, target_pc, _) =
+        Arm64Process::from_synthetic(&code, Arm64AbiKind::Aapcs64, &[]).unwrap();
+
+    let host = WireDllHost::from_backend(HostBackend::Arm64Ir(proc));
+
+    let valid_layout = WireHleBclLayout {
+        struct_size: std::mem::size_of::<WireHleBclLayout>() as u32,
+        string_len_off: 16,
+        string_chars_off: 20,
+        array_len_off: 24,
+        array_data_off: 32,
+        flags: 0,
+    };
+
+    unsafe {
+        // Validation guards
+        assert_eq!(
+            wire_dllhost_register_hle(std::ptr::null_mut(), target_pc, WIRE_HLE_STR_GET_CHARS, &valid_layout),
+            -1
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, 0, WIRE_HLE_STR_GET_CHARS, &valid_layout),
+            -1
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_pc, WIRE_HLE_NONE, &valid_layout),
+            -1
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_pc, 99, &valid_layout),
+            -1
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_pc, WIRE_HLE_STR_GET_CHARS, std::ptr::null()),
+            -1
+        );
+        let bad_sz = WireHleBclLayout {
+            struct_size: 4,
+            ..valid_layout
+        };
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_pc, WIRE_HLE_STR_GET_CHARS, &bad_sz),
+            -1
+        );
+        let bad_flags = WireHleBclLayout {
+            flags: 1,
+            ..valid_layout
+        };
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_pc, WIRE_HLE_STR_GET_CHARS, &bad_flags),
+            -1
+        );
+        assert_eq!(wire_dllhost_hle_hits(std::ptr::null()), 0);
+        assert_eq!(wire_dllhost_hle_fallbacks(std::ptr::null()), 0);
+
+        // Register WIRE_HLE_STR_INDEX_OF_VALUE_SC
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_pc, WIRE_HLE_STR_INDEX_OF_VALUE_SC, &valid_layout),
+            0
+        );
+
+        let alloc_str = |s: &str| -> u64 {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let total = 20 + (units.len() + 1) * 2;
+            let addr = wire_dllhost_alloc(host, total as u64);
+            let mut buf = vec![0u8; total];
+            buf[16..20].copy_from_slice(&(units.len() as i32).to_le_bytes());
+            for (i, &u) in units.iter().enumerate() {
+                buf[20 + i * 2..20 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            assert_eq!(wire_dllhost_write(host, addr, buf.as_ptr(), buf.len()), 0);
+            addr
+        };
+        let hay = alloc_str("ProsceniaWIRE");
+        let needle = alloc_str("WIRE");
+
+        for jit in [0i32, 1i32] {
+            wire_dllhost_set_jit_enabled(host, jit);
+            let mut out = WireVal::void();
+            let mut err = [0 as c_char; 128];
+            let args_hit = [
+                WireVal::ptr(hay),
+                WireVal::ptr(needle),
+                WireVal::i64(0),
+                WireVal::i64(13),
+                WireVal::i64(0), // CurrentCulture (safe ASCII)
+            ];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    target_pc,
+                    args_hit.as_ptr(),
+                    args_hit.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    10_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo as u32 as i32, 9);
+
+            // Null needle -> fallback executes guest code returning 0x5555
+            let args_fb = [
+                WireVal::ptr(hay),
+                WireVal::ptr(0),
+                WireVal::i64(0),
+                WireVal::i64(13),
+                WireVal::i64(4),
+            ];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    target_pc,
+                    args_fb.as_ptr(),
+                    args_fb.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    10_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo, 0x5555);
+        }
+
+        assert_eq!(wire_dllhost_hle_hits(host), 2);
+        assert_eq!(wire_dllhost_hle_fallbacks(host), 2);
+        wire_dllhost_destroy(host);
+    }
+}
+
+#[test]
+fn c_abi_bcl_hle_win64_x64_register_and_stats() {
+    use wire::ir::bcl_hle::{
+        WIRE_HLE_NONE, WIRE_HLE_STR_GET_CHARS, WIRE_HLE_STR_INDEX_OF_VALUE_SC,
+    };
+
+    // Synthetic Win64 x86-64 DLL:
+    //   0x00: DllMain          -> mov eax, 1; ret
+    //   0x10: str_index_of_sc  -> mov eax, 0x5555; ret  (guest fallback sentinel)
+    //   0x20: str_get_chars    -> mov eax, 0x4444; ret  (guest fallback sentinel)
+    let mut code = vec![0x90u8; 0x40];
+    code[0x00..0x06].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    code[0x10..0x16].copy_from_slice(&[0xb8, 0x55, 0x55, 0x00, 0x00, 0xc3]);
+    code[0x20..0x26].copy_from_slice(&[0xb8, 0x44, 0x44, 0x00, 0x00, 0xc3]);
+
+    let dll_bytes = build_minimal_pe64_dll(
+        &code,
+        &[("str_index_of_sc", 0x10), ("str_get_chars", 0x20)],
+    );
+    let tmp_dir =
+        std::env::temp_dir().join(format!("wire_dllhost_hle_x64_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dll_path = tmp_dir.join("test_hle_x64.dll");
+    std::fs::write(&dll_path, &dll_bytes).unwrap();
+
+    let valid_layout = WireHleBclLayout {
+        struct_size: std::mem::size_of::<WireHleBclLayout>() as u32,
+        string_len_off: 16,
+        string_chars_off: 20,
+        array_len_off: 24,
+        array_data_off: 32,
+        flags: 0,
+    };
+
+    unsafe {
+        let c_path = CString::new(dll_path.to_str().unwrap()).unwrap();
+        let mut err = [0 as c_char; 256];
+        let host = wire_dllhost_load(c_path.as_ptr(), 100_000, err.as_mut_ptr(), err.len());
+        assert!(
+            !host.is_null(),
+            "load failed: {:?}",
+            CStr::from_ptr(err.as_ptr())
+        );
+        assert_eq!(wire_dllhost_guest_arch(host), WireGuestArch::X64Win64 as u32);
+
+        let sym_idx = CString::new("str_index_of_sc").unwrap();
+        let sym_chr = CString::new("str_get_chars").unwrap();
+        let target_idx = wire_dllhost_find_export(host, sym_idx.as_ptr());
+        let target_chr = wire_dllhost_find_export(host, sym_chr.as_ptr());
+        assert_ne!(target_idx, 0);
+        assert_ne!(target_chr, 0);
+
+        // Validation guards on Win64X64
+        assert_eq!(
+            wire_dllhost_register_hle(host, 0, WIRE_HLE_STR_GET_CHARS, &valid_layout),
+            -1
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_idx, WIRE_HLE_NONE, &valid_layout),
+            -1
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_idx, 99, &valid_layout),
+            -1
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_idx, WIRE_HLE_STR_GET_CHARS, std::ptr::null()),
+            -1
+        );
+
+        // Register both HLE shims on Win64X64
+        assert_eq!(
+            wire_dllhost_register_hle(
+                host,
+                target_idx,
+                WIRE_HLE_STR_INDEX_OF_VALUE_SC,
+                &valid_layout
+            ),
+            0
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, target_chr, WIRE_HLE_STR_GET_CHARS, &valid_layout),
+            0
+        );
+
+        let alloc_str = |s: &str| -> u64 {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let total = 20 + (units.len() + 1) * 2;
+            let addr = wire_dllhost_alloc(host, total as u64);
+            assert_ne!(addr, 0);
+            let mut buf = vec![0u8; total];
+            buf[16..20].copy_from_slice(&(units.len() as i32).to_le_bytes());
+            for (i, &u) in units.iter().enumerate() {
+                buf[20 + i * 2..20 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            assert_eq!(wire_dllhost_write(host, addr, buf.as_ptr(), buf.len()), 0);
+            addr
+        };
+        let hay = alloc_str("ProsceniaWIRE");
+        let needle = alloc_str("WIRE");
+
+        for jit in [0i32, 1i32] {
+            wire_dllhost_set_jit_enabled(host, jit);
+            let mut out = WireVal::void();
+
+            // 1. 5-arg IndexOf hit (exercises Win64 RCX/RDX/R8/R9 + [RSP+0x28] stack arg4)
+            let args_hit = [
+                WireVal::ptr(hay),
+                WireVal::ptr(needle),
+                WireVal::i64(0),
+                WireVal::i64(13),
+                WireVal::i64(0), // CurrentCulture (safe ASCII)
+            ];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    target_idx,
+                    args_hit.as_ptr(),
+                    args_hit.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "win64 HLE hit failed (jit={jit}): {:?}",
+                CStr::from_ptr(err.as_ptr())
+            );
+            assert_eq!(out.lo as u32 as i32, 9);
+
+            // 2. Null needle -> fallback executes real x86-64 guest code returning 0x5555
+            let args_fb = [
+                WireVal::ptr(hay),
+                WireVal::ptr(0),
+                WireVal::i64(0),
+                WireVal::i64(13),
+                WireVal::i64(4),
+            ];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    target_idx,
+                    args_fb.as_ptr(),
+                    args_fb.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "win64 HLE fallback failed (jit={jit}): {:?}",
+                CStr::from_ptr(err.as_ptr())
+            );
+            assert_eq!(out.lo, 0x5555);
+
+            // 3. get_Chars hit
+            let chr_hit = [WireVal::ptr(hay), WireVal::i64(9)];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    target_chr,
+                    chr_hit.as_ptr(),
+                    chr_hit.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo, b'W' as u64);
+
+            // 4. get_Chars OOB -> fallback returns 0x4444
+            let chr_fb = [WireVal::ptr(hay), WireVal::i64(99)];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    target_chr,
+                    chr_fb.as_ptr(),
+                    chr_fb.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo, 0x4444);
+        }
+
+        // Also verify v1 wire_dllhost_call_ex hits the registered Win64 HLE shim
+        let mut ex_ret = 0u64;
+        let ex_args = [hay, 0];
+        assert_eq!(
+            wire_dllhost_call_ex(
+                host,
+                target_chr,
+                ex_args.as_ptr(),
+                ex_args.len(),
+                std::ptr::null(),
+                0,
+                100_000,
+                &mut ex_ret,
+                std::ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            0
+        );
+        assert_eq!(ex_ret, b'P' as u64);
+
+        assert_eq!(wire_dllhost_hle_hits(host), 5);
+        assert_eq!(wire_dllhost_hle_fallbacks(host), 4);
+
+        wire_dllhost_free(host, needle);
+        wire_dllhost_free(host, hay);
+        wire_dllhost_destroy(host);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

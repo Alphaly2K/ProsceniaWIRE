@@ -480,11 +480,6 @@ impl RegisterSegment {
         }
     }
 }
-pub(crate) const SEG_KIND_NORMAL: u8 = 0;
-pub(crate) const SEG_KIND_CALL: u8 = 1;
-pub(crate) const SEG_KIND_RET: u8 = 2;
-pub(crate) const SEG_KIND_MIXED: u8 = 3;
-
 const OP_NOP: u8 = 0;
 const OP_MOV64_RR: u8 = 1;
 const OP_MOV32_RR: u8 = 2;
@@ -1359,18 +1354,10 @@ fn fast_store_slow(
 /// A short checked sequence commits each original instruction independently.
 /// No FLAGS deletion is allowed across a possible data fault.
 pub(crate) struct CheckedSegment {
-    // Hot chaining header:
-    pub(crate) pc: u64,
     pub(crate) bytes: u64,
-    pub(crate) link_epoch: Cell<u64>,
-    pub(crate) link0_pc: Cell<u64>,
-    pub(crate) link0_seg: Cell<*const CheckedSegment>,
-    pub(crate) link1_pc: Cell<u64>,
-    pub(crate) link1_seg: Cell<*const CheckedSegment>,
     store_mask: u32,
     update_flags: u32,
     pub(crate) num_insns: u8,
-    pub(crate) kind: u8,
     pub(crate) has_fused_tail: bool,
     pub(crate) mixed: bool,
     // Compact compiled micro-ops (16 bytes each) for scalar segments:
@@ -1384,54 +1371,6 @@ const CHECKED_LIMIT: usize = 32;
 impl CheckedSegment {
     pub(crate) fn instructions(&self) -> &[ScalarIr] {
         &self.instructions
-    }
-    #[inline(always)]
-    pub(crate) fn set_link(&self, epoch: u64, target_pc: u64, target_seg: *const CheckedSegment) {
-        if self.link_epoch.get() != epoch {
-            self.link_epoch.set(epoch);
-            self.link0_pc.set(target_pc);
-            self.link0_seg.set(target_seg);
-            self.link1_pc.set(u64::MAX);
-            self.link1_seg.set(std::ptr::null());
-        } else if self.link0_pc.get() == target_pc {
-            self.link0_seg.set(target_seg);
-        } else if self.link1_pc.get() == u64::MAX || self.link1_pc.get() == target_pc {
-            self.link1_pc.set(target_pc);
-            self.link1_seg.set(target_seg);
-        } else {
-            self.link0_pc.set(target_pc);
-            self.link0_seg.set(target_seg);
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn set_call_target(
-        &self,
-        epoch: u64,
-        target_pc: u64,
-        target_seg: *const CheckedSegment,
-    ) {
-        if self.link_epoch.get() != epoch {
-            self.link_epoch.set(epoch);
-            self.link1_pc.set(u64::MAX);
-            self.link1_seg.set(std::ptr::null());
-        }
-        self.link0_pc.set(target_pc);
-        self.link0_seg.set(target_seg);
-    }
-    #[inline(always)]
-    pub(crate) fn set_call_return_site(
-        &self,
-        epoch: u64,
-        ret_pc: u64,
-        ret_seg: *const CheckedSegment,
-    ) {
-        if self.link_epoch.get() != epoch {
-            self.link_epoch.set(epoch);
-            self.link0_pc.set(u64::MAX);
-            self.link0_seg.set(std::ptr::null());
-        }
-        self.link1_pc.set(ret_pc);
-        self.link1_seg.set(ret_seg);
     }
     pub(crate) fn lower(bytes: &[u8], pc: u64, keep_ir: bool) -> Option<Self> {
         let mut decoder = Decoder::with_ip(64, bytes, pc, DecoderOptions::NONE);
@@ -1489,29 +1428,12 @@ impl CheckedSegment {
         let num_insns = instructions.len() as u8;
         let seg_bytes: u64 = instructions.iter().map(|ir| ir.len as u64).sum();
         let mixed = instructions.iter().any(|ir| !ir.is_scalar());
-        let last_op = instructions.last().unwrap().opcode >> 2;
-        let kind = if mixed && BUILD_DIAGNOSTICS_V2 {
-            SEG_KIND_MIXED
-        } else if last_op == CALL {
-            SEG_KIND_CALL
-        } else if last_op == RETURN {
-            SEG_KIND_RET
-        } else {
-            SEG_KIND_NORMAL
-        };
         if mixed && BUILD_DIAGNOSTICS_V2 {
             return Some(Self {
-                pc,
                 bytes: seg_bytes,
-                link_epoch: Cell::new(0),
-                link0_pc: Cell::new(u64::MAX),
-                link0_seg: Cell::new(std::ptr::null()),
-                link1_pc: Cell::new(u64::MAX),
-                link1_seg: Cell::new(std::ptr::null()),
                 store_mask,
                 update_flags,
                 num_insns,
-                kind,
                 has_fused_tail: false,
                 mixed: true,
                 ops: Box::default(),
@@ -1534,17 +1456,10 @@ impl CheckedSegment {
             }
         }
         Some(Self {
-            pc,
             bytes: seg_bytes,
-            link_epoch: Cell::new(0),
-            link0_pc: Cell::new(u64::MAX),
-            link0_seg: Cell::new(std::ptr::null()),
-            link1_pc: Cell::new(u64::MAX),
-            link1_seg: Cell::new(std::ptr::null()),
             store_mask,
             update_flags,
             num_insns,
-            kind,
             has_fused_tail,
             mixed: false,
             ops: ops.into(),
@@ -1591,248 +1506,6 @@ impl CheckedSegment {
         } else {
             self.execute_fast_partial(cpu, mem, remaining as usize, lf)
         }
-    }
-    /// Flattened register-pinned block-chaining loop: keeps `read_tlb`,
-    /// `write_tlb`, `LazyFlags`, `seg_epoch`, `ras`, and `chain_work` pinned
-    /// in hardware registers across chained `CheckedSegment` transitions.
-    #[cfg_attr(
-        target_os = "macos",
-        link_section = "__TEXT,__wire_irchk,regular,pure_instructions"
-    )]
-    pub(crate) fn execute_chain(
-        first_seg: *const CheckedSegment,
-        cpu: &mut Cpu64,
-        mem: &mut Memory,
-        until: u64,
-        sentinel_floor: u64,
-        links_enabled: bool,
-    ) -> Result<(), String> {
-        const RAS_SIZE: usize = 16;
-        const RAS_MASK: usize = RAS_SIZE - 1;
-        let mut ras: [(u64, *const CheckedSegment, *const CheckedSegment); RAS_SIZE] =
-            [(u64::MAX, std::ptr::null(), std::ptr::null()); RAS_SIZE];
-        let mut ras_top: usize = 0;
-        let mut seg_epoch = mem.segment_epoch();
-        let mut ras_epoch = seg_epoch;
-        let mut lf = LazyFlags::NONE;
-        let mut cur_ptr = first_seg;
-        let read_tlb = mem.read_tlb_ptr();
-        let write_tlb = mem.write_tlb_ptr();
-        let mut remaining = until - cpu.work;
-        let mut chain_work: u64 = 0;
-        let mut err_out: Option<String> = None;
-
-        loop {
-            let cur_seg = unsafe { &*cur_ptr };
-            let n = cur_seg.num_insns as u64;
-            if !cur_seg.mixed && remaining >= n {
-                let exit = cur_seg.execute_fast_full(cpu, mem, read_tlb, write_tlb, &mut lf, &mut err_out);
-                if matches!(exit, FastExit::Ok) {
-                    chain_work += n;
-                    remaining -= n;
-                } else {
-                    cpu.work += chain_work;
-                    cpu.retired += chain_work;
-                    return cur_seg.finish_fast_exit(cpu, exit, &mut lf, err_out);
-                }
-            } else {
-                cpu.work += chain_work;
-                cpu.retired += chain_work;
-                chain_work = 0;
-                let before = cpu.work;
-                if let Err(e) = cur_seg.execute_with_lazy(cpu, mem, remaining, &mut lf) {
-                    lf.materialize(cpu);
-                    return Err(e);
-                }
-                let done = cpu.work - before;
-                remaining = remaining.saturating_sub(done);
-                if done < n {
-                    break;
-                }
-            }
-            if remaining == 0 {
-                break;
-            }
-            let next = cpu.rip;
-            if next >= sentinel_floor || !links_enabled {
-                break;
-            }
-            let kind = cur_seg.kind;
-            let next_ptr = if kind == SEG_KIND_CALL {
-                let ret_pc = cur_seg.pc.wrapping_add(cur_seg.bytes);
-                let ret_seg = if cur_seg.link_epoch.get() == seg_epoch
-                    && cur_seg.link1_pc.get() == ret_pc
-                {
-                    cur_seg.link1_seg.get()
-                } else {
-                    std::ptr::null()
-                };
-                ras[ras_top] = (ret_pc, ret_seg, cur_ptr);
-                ras_top = (ras_top + 1) & RAS_MASK;
-                if cur_seg.link_epoch.get() == seg_epoch && cur_seg.link0_pc.get() == next {
-                    let t = cur_seg.link0_seg.get();
-                    if !t.is_null() {
-                        t
-                    } else {
-                        match Self::resolve_and_link_call(mem, cur_ptr, next, &mut seg_epoch, &mut ras, &mut ras_epoch) {
-                            Ok(Some(t)) => t,
-                            Ok(None) => break,
-                            Err(e) => {
-                                cpu.work += chain_work;
-                                cpu.retired += chain_work;
-                                lf.materialize(cpu);
-                                return Err(e);
-                            }
-                        }
-                    }
-                } else {
-                    match Self::resolve_and_link_call(mem, cur_ptr, next, &mut seg_epoch, &mut ras, &mut ras_epoch) {
-                        Ok(Some(t)) => t,
-                        Ok(None) => break,
-                        Err(e) => {
-                            cpu.work += chain_work;
-                            cpu.retired += chain_work;
-                            lf.materialize(cpu);
-                            return Err(e);
-                        }
-                    }
-                }
-            } else if kind == SEG_KIND_RET {
-                ras_top = ras_top.wrapping_sub(1) & RAS_MASK;
-                let (ras_pc, ras_seg, call_site_ptr) = ras[ras_top];
-                if ras_pc == next && ras_epoch == seg_epoch {
-                    if !ras_seg.is_null() {
-                        ras_seg
-                    } else {
-                        match Self::resolve_and_link_ret(mem, call_site_ptr, next, &mut seg_epoch, &mut ras, &mut ras_epoch) {
-                            Ok(Some(t)) => t,
-                            Ok(None) => break,
-                            Err(e) => {
-                                cpu.work += chain_work;
-                                cpu.retired += chain_work;
-                                lf.materialize(cpu);
-                                return Err(e);
-                            }
-                        }
-                    }
-                } else if cur_seg.link_epoch.get() == seg_epoch && cur_seg.link0_pc.get() == next {
-                    cur_seg.link0_seg.get()
-                } else if cur_seg.link_epoch.get() == seg_epoch && cur_seg.link1_pc.get() == next {
-                    cur_seg.link1_seg.get()
-                } else {
-                    match Self::resolve_and_link(mem, cur_ptr, next, &mut seg_epoch, &mut ras, &mut ras_epoch) {
-                        Ok(Some(t)) => t,
-                        Ok(None) => break,
-                        Err(e) => {
-                            cpu.work += chain_work;
-                            cpu.retired += chain_work;
-                            lf.materialize(cpu);
-                            return Err(e);
-                        }
-                    }
-                }
-            } else if cur_seg.link_epoch.get() == seg_epoch && cur_seg.link0_pc.get() == next {
-                cur_seg.link0_seg.get()
-            } else if cur_seg.link_epoch.get() == seg_epoch && cur_seg.link1_pc.get() == next {
-                cur_seg.link1_seg.get()
-            } else {
-                match Self::resolve_and_link(mem, cur_ptr, next, &mut seg_epoch, &mut ras, &mut ras_epoch) {
-                    Ok(Some(t)) => t,
-                    Ok(None) => break,
-                    Err(e) => {
-                        cpu.work += chain_work;
-                        cpu.retired += chain_work;
-                        lf.materialize(cpu);
-                        return Err(e);
-                    }
-                }
-            };
-            if next_ptr.is_null() {
-                break;
-            }
-            let tseg = unsafe { &*next_ptr };
-            if next.wrapping_add(tseg.bytes) <= sentinel_floor {
-                cur_ptr = next_ptr;
-                continue;
-            }
-            break;
-        }
-        cpu.work += chain_work;
-        cpu.retired += chain_work;
-        lf.materialize(cpu);
-        Ok(())
-    }
-    #[cold]
-    #[inline(never)]
-    fn resolve_and_link(
-        mem: &Memory,
-        cur_ptr: *const CheckedSegment,
-        next: u64,
-        seg_epoch: &mut u64,
-        ras: &mut [(u64, *const CheckedSegment, *const CheckedSegment); 16],
-        ras_epoch: &mut u64,
-    ) -> Result<Option<*const CheckedSegment>, String> {
-        let resolved = mem.resolve_checked_target(next)?;
-        let new_epoch = mem.segment_epoch();
-        let Some(target_ptr) = resolved else {
-            return Ok(None);
-        };
-        if new_epoch == *seg_epoch {
-            unsafe { &*cur_ptr }.set_link(*seg_epoch, next, target_ptr);
-        } else {
-            *seg_epoch = new_epoch;
-            *ras = [(u64::MAX, std::ptr::null(), std::ptr::null()); 16];
-            *ras_epoch = new_epoch;
-        }
-        Ok(Some(target_ptr))
-    }
-    #[cold]
-    #[inline(never)]
-    fn resolve_and_link_call(
-        mem: &Memory,
-        cur_ptr: *const CheckedSegment,
-        next: u64,
-        seg_epoch: &mut u64,
-        ras: &mut [(u64, *const CheckedSegment, *const CheckedSegment); 16],
-        ras_epoch: &mut u64,
-    ) -> Result<Option<*const CheckedSegment>, String> {
-        let resolved = mem.resolve_checked_target(next)?;
-        let new_epoch = mem.segment_epoch();
-        let Some(target_ptr) = resolved else {
-            return Ok(None);
-        };
-        if new_epoch == *seg_epoch {
-            unsafe { &*cur_ptr }.set_call_target(*seg_epoch, next, target_ptr);
-        } else {
-            *seg_epoch = new_epoch;
-            *ras = [(u64::MAX, std::ptr::null(), std::ptr::null()); 16];
-            *ras_epoch = new_epoch;
-        }
-        Ok(Some(target_ptr))
-    }
-    #[cold]
-    #[inline(never)]
-    fn resolve_and_link_ret(
-        mem: &Memory,
-        call_site_ptr: *const CheckedSegment,
-        next: u64,
-        seg_epoch: &mut u64,
-        ras: &mut [(u64, *const CheckedSegment, *const CheckedSegment); 16],
-        ras_epoch: &mut u64,
-    ) -> Result<Option<*const CheckedSegment>, String> {
-        let resolved = mem.resolve_checked_target(next)?;
-        let new_epoch = mem.segment_epoch();
-        let Some(target_ptr) = resolved else {
-            return Ok(None);
-        };
-        if new_epoch == *seg_epoch && !call_site_ptr.is_null() {
-            unsafe { &*call_site_ptr }.set_call_return_site(*seg_epoch, next, target_ptr);
-        } else if new_epoch != *seg_epoch {
-            *seg_epoch = new_epoch;
-            *ras = [(u64::MAX, std::ptr::null(), std::ptr::null()); 16];
-            *ras_epoch = new_epoch;
-        }
-        Ok(Some(target_ptr))
     }
     #[cold]
     #[inline(never)]

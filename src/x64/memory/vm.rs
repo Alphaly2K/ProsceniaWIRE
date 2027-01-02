@@ -1,12 +1,14 @@
 //! Windows virtual memory contracts over checked 64-bit data pages.
 use super::{
-    Allocation, Memory, Page, PageData, COMMIT_BYTE_LIMIT, EXECUTE, MAPPING_BYTE_LIMIT, PAGE, READ,
+    Allocation, Memory, Page, COMMIT_BYTE_LIMIT, EXECUTE, MAPPING_BYTE_LIMIT, PAGE, READ,
     USER_END, WRITE,
 };
 use crate::mem::{MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEM_RESERVE, PAGE_GUARD};
 use std::cell::Cell;
 const GRANULARITY: u64 = 65536;
 const APP_END: u64 = USER_END - GRANULARITY;
+const FLAT_ALLOC_START: u64 = 0x1000_0000;
+const FLAT_ALLOC_MARGIN: u64 = 0x1000_0000;
 impl Memory {
     pub(crate) fn map_file_view(&mut self, address: u64, bytes: &[u8]) -> Result<u64, u32> {
         let span = (bytes.len() as u64).div_ceil(PAGE) * PAGE;
@@ -51,14 +53,28 @@ impl Memory {
         let mut executable_changed = false;
         while copied < bytes.len() {
             let at = base + offset + copied as u64;
-            let page = self
-                .pages
-                .get_mut(&(at & !(PAGE - 1)))
-                .ok_or("missing file view page")?;
+            let page_base = at & !(PAGE - 1);
             let start = (at & (PAGE - 1)) as usize;
             let n = (4096 - start).min(bytes.len() - copied);
-            executable_changed |= page.permissions & EXECUTE != 0;
-            page.data[start..start + n].copy_from_slice(&bytes[copied..copied + n]);
+            let (is_flat, is_exec) = {
+                let page = self
+                    .pages
+                    .get_mut(&page_base)
+                    .ok_or("missing file view page")?;
+                let is_flat = page.data.is_flat();
+                let is_exec = page.permissions & EXECUTE != 0;
+                if !is_flat {
+                    page.data[start..start + n].copy_from_slice(&bytes[copied..copied + n]);
+                }
+                (is_flat, is_exec)
+            };
+            executable_changed |= is_exec;
+            if is_flat {
+                self.flat
+                    .as_ref()
+                    .expect("flat PageData requires FlatArena")
+                    .write_bytes_force(at, &bytes[copied..copied + n])?;
+            }
             copied += n;
         }
         self.invalidate_mapping(executable_changed);
@@ -166,7 +182,51 @@ impl Memory {
         }
         Ok((start, end))
     }
+    fn find_free_in_window(&self, start: u64, end: u64, size: u64, align: u64) -> Option<u64> {
+        debug_assert!(align.is_power_of_two() && align >= PAGE);
+        let mask = align - 1;
+        let mut cursor = start.checked_add(mask)? & !mask;
+        if cursor >= end {
+            return None;
+        }
+        if let Some((_, prev)) = self.allocations.range(..=cursor).next_back() {
+            if prev.end > cursor {
+                cursor = prev.end.checked_add(mask)? & !mask;
+                if cursor >= end {
+                    return None;
+                }
+            }
+        }
+        for (&base, allocation) in self.allocations.range(cursor..end) {
+            if cursor.checked_add(size)? <= base {
+                return Some(cursor);
+            }
+            if allocation.end > cursor {
+                cursor = allocation.end.checked_add(mask)? & !mask;
+                if cursor >= end {
+                    return None;
+                }
+            }
+        }
+        if cursor.checked_add(size)? <= end {
+            Some(cursor)
+        } else {
+            None
+        }
+    }
     fn find_free(&self, size: u64, top_down: bool) -> Option<u64> {
+        if !top_down {
+            let flat_size = self.flat_size();
+            if flat_size > FLAT_ALLOC_START + FLAT_ALLOC_MARGIN {
+                let flat_end = flat_size - FLAT_ALLOC_MARGIN;
+                if let Some(addr) =
+                    self.find_free_in_window(FLAT_ALLOC_START, flat_end, size, GRANULARITY)
+                {
+                    return Some(addr);
+                }
+            }
+            return self.find_free_in_window(GRANULARITY, APP_END, size, GRANULARITY);
+        }
         let mut cursor = GRANULARITY;
         let mut found = None;
         for (&base, allocation) in &self.allocations {
@@ -174,19 +234,12 @@ impl Memory {
                 break;
             }
             if cursor.checked_add(size)? <= base {
-                if !top_down {
-                    return Some(cursor);
-                }
                 found = Some((base - size) & !(GRANULARITY - 1));
             }
             cursor = cursor.max(allocation.end.div_ceil(GRANULARITY) * GRANULARITY);
         }
         if cursor.checked_add(size)? <= APP_END {
-            return Some(if top_down {
-                (APP_END - size) & !(GRANULARITY - 1)
-            } else {
-                cursor
-            });
+            return Some((APP_END - size) & !(GRANULARITY - 1));
         }
         found
     }
@@ -202,13 +255,54 @@ impl Memory {
         if !Self::commit_capacity(self.pages.len(), missing) {
             return Err(8);
         }
+        if let Some(arena) = &self.flat {
+            let flat_end = end.min(arena.size());
+            if start < flat_end && missing != 0 {
+                let fast_perm = Self::flat_perm_for_page(permissions, protection, 0);
+                let host_perm = Self::flat_host_perm_for_page(permissions);
+                let mut committed_runs: Vec<(u64, u64)> = Vec::new();
+                let mut run_start: Option<u64> = None;
+                let mut p = start;
+                while p < flat_end {
+                    if !self.pages.contains_key(&p) {
+                        if run_start.is_none() {
+                            run_start = Some(p);
+                        }
+                    } else if let Some(rs) = run_start.take() {
+                        if arena
+                            .commit_pages_with_host(rs, p - rs, fast_perm, host_perm)
+                            .is_err()
+                        {
+                            for (cs, cl) in committed_runs {
+                                let _ = arena.decommit_pages(cs, cl);
+                            }
+                            return Err(8);
+                        }
+                        committed_runs.push((rs, p - rs));
+                    }
+                    p += PAGE;
+                }
+                if let Some(rs) = run_start {
+                    if arena
+                        .commit_pages_with_host(rs, flat_end - rs, fast_perm, host_perm)
+                        .is_err()
+                    {
+                        for (cs, cl) in committed_runs {
+                            let _ = arena.decommit_pages(cs, cl);
+                        }
+                        return Err(8);
+                    }
+                }
+            }
+        }
         for p in (start..end).step_by(PAGE as usize) {
             self.page_addresses.insert(p);
             if !self.pages.contains_key(&p) {
+                let data = self.make_page_data(p);
                 self.pages.insert(
                     p,
                     Page {
-                        data: PageData::new_zeroed(),
+                        data,
                         permissions,
                         protection: Cell::new(protection),
                         generation: 0,
@@ -272,7 +366,7 @@ impl Memory {
     }
     pub fn virtual_free(&mut self, address: u64, size: u64, flags: u32) -> Result<(), u32> {
         let mut executable_changed = false;
-        let (inv_start, inv_end) = if flags == 0x8000 {
+        let (inv_start, inv_end, release) = if flags == 0x8000 {
             let allocation = self.allocations.get(&address).copied().ok_or(487u32)?;
             if size != 0 {
                 return Err(87);
@@ -280,15 +374,7 @@ impl Memory {
             if !allocation.guest {
                 return Err(487);
             }
-            self.pages.retain(|&p, page| {
-                let keep = p < address || p >= allocation.end;
-                executable_changed |= !keep && page.permissions & EXECUTE != 0;
-                keep
-            });
-            self.page_addresses
-                .retain(|&p| p < address || p >= allocation.end);
-            self.allocations.remove(&address);
-            (address, allocation.end)
+            (address, allocation.end, true)
         } else if flags == 0x4000 {
             let (start, end) = if size == 0 {
                 let allocation = self.allocations.get(&address).ok_or(487u32)?;
@@ -299,16 +385,41 @@ impl Memory {
             if !self.containing(start, end)?.1.guest {
                 return Err(487);
             }
-            self.pages.retain(|&p, page| {
-                let keep = p < start || p >= end;
-                executable_changed |= !keep && page.permissions & EXECUTE != 0;
-                keep
-            });
-            self.page_addresses.retain(|&p| p < start || p >= end);
-            (start, end)
+            (start, end, false)
         } else {
             return Err(87);
         };
+        // Coalesce actually-committed flat pages into contiguous decommit runs so
+        // releasing large reserved-only ranges performs zero host mprotect/madvise syscalls.
+        let flat_size = self.flat_size();
+        let flat_end = inv_end.min(flat_size);
+        let mut flat_runs: Vec<(u64, u64)> = Vec::new();
+        if inv_start < flat_end {
+            for &p in self.page_addresses.range(inv_start..flat_end) {
+                if let Some(last) = flat_runs.last_mut() {
+                    if last.0 + last.1 == p {
+                        last.1 += PAGE;
+                        continue;
+                    }
+                }
+                flat_runs.push((p, PAGE));
+            }
+        }
+        self.pages.retain(|&p, page| {
+            let keep = p < inv_start || p >= inv_end;
+            executable_changed |= !keep && page.permissions & EXECUTE != 0;
+            keep
+        });
+        self.page_addresses
+            .retain(|&p| p < inv_start || p >= inv_end);
+        if release {
+            self.allocations.remove(&address);
+        }
+        if let Some(arena) = &self.flat {
+            for (run_start, run_len) in flat_runs {
+                let _ = arena.decommit_pages(run_start, run_len);
+            }
+        }
         self.invalidate_mapping_range(inv_start, inv_end, executable_changed);
         Ok(())
     }
@@ -321,6 +432,8 @@ impl Memory {
         let old = self.validate_protect(address, size, protection)?;
         let permissions = Self::protection_permissions(protection)?;
         let (start, end) = Self::rounded(address, size, PAGE)?;
+        self.protect_flat_range(start, end, permissions, protection)
+            .map_err(|_| 8u32)?;
         let mut executable_changed = permissions & EXECUTE != 0;
         let mut changed_any = false;
         for p in (start..end).step_by(PAGE as usize) {

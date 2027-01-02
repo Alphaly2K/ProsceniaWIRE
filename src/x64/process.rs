@@ -250,6 +250,19 @@ impl Modules {
         Ok(base)
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitStats {
+    pub blocks_compiled: u64,
+    pub blocks_invalidated: u64,
+    pub calls: u64,
+    pub chained_calls: u64,
+    pub retired: u64,
+    pub patched_links: u64,
+    pub faults: u64,
+    pub tlb_misses: u64,
+    pub compile_failures: u64,
+}
+
 pub struct Process64 {
     pub memory: Memory,
     pub cpu: Cpu64,
@@ -270,7 +283,7 @@ pub struct Process64 {
     loader: Modules,
     host_fp: bool,
     aot: Option<super::aot::AotRuntime>,
-    jit: Option<super::jit::JitRuntime>,
+    wire_ir: super::wire_ir::X64WireEngine,
     phase_timers: Option<PhaseTimers>,
     interp_profile: Option<InterpProfile>,
     host_return_pc: u64,
@@ -652,9 +665,13 @@ impl Process64 {
             loader: loaded,
             host_fp: false,
             aot: None,
-            jit: (std::env::var("WIRE_JIT").as_deref() == Ok("1")
-                && super::jit::JitRuntime::is_supported())
-                .then(super::jit::JitRuntime::new),
+            wire_ir: {
+                let mut engine = super::wire_ir::X64WireEngine::new();
+                if std::env::var("WIRE_JIT").as_deref() == Ok("1") {
+                    engine.set_jit_enabled(true);
+                }
+                engine
+            },
             phase_timers: PhaseTimers::from_env(),
             interp_profile: InterpProfile::from_env(),
             host_return_pc: RETURN,
@@ -672,6 +689,7 @@ impl Process64 {
     /// mandatory MIN/MAX/CVTT fixes, and automatic APFloat fallback on unmasked #XM).
     pub fn enable_host_fp(&mut self, enabled: bool) {
         self.host_fp = enabled;
+        self.wire_ir.set_fast_fp(enabled);
     }
     /// Load an optional precompiled `wire-ir` AOT `.dylib` for hybrid execution.
     pub fn enable_aot_dylib(&mut self, path: &Path) -> Result<(), String> {
@@ -684,21 +702,37 @@ impl Process64 {
     /// Enable or disable the native dynamic recompiler (JIT) when supported by the host.
     /// Returns true if JIT is active after this call.
     pub fn set_jit_enabled(&mut self, enabled: bool) -> bool {
-        if enabled && super::jit::JitRuntime::is_supported() {
-            if self.jit.is_none() {
-                self.jit = Some(super::jit::JitRuntime::new());
-            }
-            true
-        } else {
-            self.jit = None;
-            false
-        }
+        self.wire_ir.set_jit_enabled(enabled)
     }
-    pub fn jit_stats(&self) -> Option<super::jit::JitStats> {
-        self.jit.as_ref().map(|j| j.stats())
+    /// Register a standard `.NET BCL` native HLE shim at guest code address `addr`.
+    pub fn register_bcl_hle(&self, addr: u64, entry: crate::ir::bcl_hle::BclHleEntry) {
+        self.wire_ir.register_bcl_hle(addr, entry);
+    }
+    /// Total standard `.NET BCL` HLE invocations satisfied directly in native Rust.
+    pub fn hle_hits(&self) -> u64 {
+        self.wire_ir.hle_hits()
+    }
+    /// Total standard `.NET BCL` HLE invocations that fell back to real guest code.
+    pub fn hle_fallbacks(&self) -> u64 {
+        self.wire_ir.hle_fallbacks()
+    }
+    pub fn jit_stats(&self) -> Option<JitStats> {
+        let jc = self.wire_ir.jit_cache_stats()?;
+        let ws = self.wire_ir.stats();
+        Some(JitStats {
+            blocks_compiled: jc.blocks_compiled,
+            blocks_invalidated: jc.blocks_invalidated,
+            calls: jc.entries,
+            chained_calls: 0,
+            retired: ws.retired,
+            patched_links: jc.patched_links,
+            faults: ws.faults,
+            tlb_misses: 0,
+            compile_failures: jc.blocks_failed,
+        })
     }
     pub fn jit_fail_histogram(&self) -> Option<String> {
-        self.jit.as_ref().map(|j| j.format_fail_histogram())
+        None
     }
     pub fn phase_timers_report(&self, total: std::time::Duration) -> Option<String> {
         self.phase_timers
@@ -1793,7 +1827,7 @@ impl Process64 {
                                 }
                             }
                         }
-                    } else if let Some(jit) = self.jit.as_mut() {
+                    } else {
                         let sentinel_floor = self
                             .runtime
                             .gateways
@@ -1804,57 +1838,23 @@ impl Process64 {
                         let gw = &self.runtime.gateways;
                         loop {
                             let rem = loop_until.saturating_sub(self.cpu.work).max(1);
-                            match jit.try_execute(&mut self.cpu, &mut self.memory, rem, |pc| {
-                                pc >= sentinel_floor && (is_sentinel_pc(pc) || gw.contains_key(&pc))
-                            }) {
-                                Some(true) => self.cpu.step_fallback(&mut self.memory)?,
+                            match self.wire_ir.try_execute(
+                                &mut self.cpu,
+                                &mut self.memory,
+                                rem,
+                                sentinel_floor,
+                                |pc| {
+                                    pc >= sentinel_floor
+                                        && (is_sentinel_pc(pc) || gw.contains_key(&pc))
+                                },
+                            ) {
+                                Some(true) | None => self.cpu.step_fallback(&mut self.memory)?,
                                 Some(false) => {}
-                                None => {
-                                    if !self.cpu.step_cached_guarded(
-                                        &mut self.memory,
-                                        1,
-                                        |start, end| {
-                                            !gw.has_entry(start, end)
-                                                && !is_sentinel_range(start, end)
-                                        },
-                                    )? {
-                                        self.cpu.step_fallback(&mut self.memory)?;
-                                    }
-                                }
                             }
                             if self.cpu.work >= loop_until
                                 || (self.cpu.rip >= sentinel_floor
                                     && (is_sentinel_pc(self.cpu.rip)
                                         || gw.contains_key(&self.cpu.rip)))
-                            {
-                                break;
-                            }
-                        }
-                    } else {
-                        let sentinel_floor = self
-                            .runtime
-                            .gateways
-                            .first_addr()
-                            .min(RETURN)
-                            .min(HOST_CALLBACK_BASE);
-                        let loop_until = until.max(self.cpu.work.saturating_add(1));
-                        loop {
-                            if !self.memory.run_cached_loop(
-                                &mut self.cpu,
-                                loop_until,
-                                sentinel_floor,
-                                |pc| is_sentinel_pc(pc) || self.runtime.gateways.contains_key(&pc),
-                                |start, end| {
-                                    !self.runtime.gateways.has_entry(start, end)
-                                        && !is_sentinel_range(start, end)
-                                },
-                            )? {
-                                self.cpu.step_fallback(&mut self.memory)?;
-                            }
-                            if self.cpu.work >= loop_until
-                                || (self.cpu.rip >= sentinel_floor
-                                    && (is_sentinel_pc(self.cpu.rip)
-                                        || self.runtime.gateways.contains_key(&self.cpu.rip)))
                             {
                                 break;
                             }

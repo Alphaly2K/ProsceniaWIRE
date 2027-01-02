@@ -157,11 +157,13 @@ impl Pages {
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Page> {
         self.slots.iter_mut().flatten().map(|(_, page, _)| page)
     }
-    pub(super) fn values_mut_cached(&mut self) -> impl Iterator<Item = (&mut Page, &Cell<bool>)> {
+    pub(super) fn entries_mut_cached(
+        &mut self,
+    ) -> impl Iterator<Item = (u64, &mut Page, &Cell<bool>)> {
         self.slots
             .iter_mut()
             .flatten()
-            .map(|(_, page, cached)| (page, &*cached))
+            .map(|(address, page, cached)| (*address, page, &*cached))
     }
 
     pub(super) fn into_entries(self) -> impl Iterator<Item = (u64, Page)> {

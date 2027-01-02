@@ -2,6 +2,7 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 mod diagnostics;
 mod pages;
@@ -88,7 +89,6 @@ struct TranslationSlot {
     validation_epoch: Cell<u64>,
     pc: Cell<u64>,
     ir: Cell<super::cpu::ir::ScalarIr>,
-    checked_ptr: Cell<*const super::cpu::ir::CheckedSegment>,
 }
 impl TranslationSlot {
     #[inline(always)]
@@ -111,10 +111,6 @@ struct TranslationCache {
     segments: Box<[SegmentCell]>,
     links: Box<[Cell<(u64, u32, u32)>]>,
     reuse: OnceCell<RefCell<Box<[ReuseBucket]>>>,
-    // Monotonically incremented on decode invalidation OR whenever any
-    // `SegmentState::Checked(_)` is dropped. Direct `*const CheckedSegment`
-    // links and the inline RAS are valid iff `link_epoch == segment_epoch`.
-    segment_epoch: Cell<u64>,
     // Four-way set order, MRU in the low two bits; empty for direct layouts.
     order: Box<[Cell<u8>]>,
 }
@@ -188,10 +184,6 @@ impl SegmentState {
         raw
     }
     #[inline(always)]
-    fn checked_ptr(&self) -> *const super::cpu::ir::CheckedSegment {
-        Self::checked_ptr_raw(self.0)
-    }
-    #[inline(always)]
     fn is_checked(&self) -> bool {
         Self::is_checked_raw(self.0)
     }
@@ -250,18 +242,6 @@ impl Drop for SegmentCell {
     }
 }
 impl TranslationCache {
-    #[inline(always)]
-    fn bump_segment_epoch(&self) {
-        let next = self.segment_epoch.get().wrapping_add(1);
-        self.segment_epoch.set(if next == 0 { 1 } else { next });
-    }
-    #[inline(always)]
-    fn drop_segment_state(&self, state: SegmentState) {
-        if state.is_checked() {
-            self.bump_segment_epoch();
-        }
-        drop(state);
-    }
     fn reuse_hash(mut pc: u64) -> usize {
         pc = (pc ^ (pc >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         pc = (pc ^ (pc >> 27)).wrapping_mul(0x94d049bb133111eb);
@@ -307,13 +287,11 @@ impl TranslationCache {
                         .is_some_and(|p| p.generation == g2));
             if !live {
                 // Drop stale segments instead of letting dead entries evict live victims.
-                self.slots[slot].checked_ptr.set(std::ptr::null());
                 let old = self.segments[slot].replace(SegmentState::unbuilt());
-                self.drop_segment_state(old);
+                drop(old);
                 return;
             }
         }
-        self.slots[slot].checked_ptr.set(std::ptr::null());
         let saved = SavedTranslation {
             pc,
             validation_epoch,
@@ -353,7 +331,7 @@ impl TranslationCache {
             }
         };
         if let Some(ev) = evicted {
-            self.drop_segment_state(ev.segment);
+            drop(ev.segment);
         }
     }
     fn hash(address: u64) -> usize {
@@ -448,45 +426,69 @@ pub(crate) enum NoncodeStoreResult {
 // `read_tlb` may reference `ZERO_PAGE`; `write_tlb` MUST NEVER point here.
 static ZERO_PAGE: [u8; 4096] = [0u8; 4096];
 
-// Raw lazily heap-allocated 4KB page backing buffer so untouched/zero-written
-// guest pages consume 0 heap bytes and software TLB pointers never alias a
-// `Box<[u8; 4096]>` under Stacked/Tree Borrows.
-pub(super) struct PageData(*mut [u8; 4096]);
+// Backing 4 KiB page storage: either a lazily heap-allocated sparse buffer
+// (`Sparse(null)` = shared immutable `ZERO_PAGE`) for addresses `>= FLAT_ARENA_SIZE`
+// (or when flat arena is disabled), or a zero-copy pointer directly into
+// `Memory::flat: Arc<FlatArena>` for addresses `< FLAT_ARENA_SIZE`.
+// Raw pointers avoid Stacked/Tree Borrows aliasing with software TLBs.
+pub(super) enum PageData {
+    Sparse(*mut [u8; 4096]),
+    Flat(*mut [u8; 4096]),
+}
 impl PageData {
     #[inline(always)]
     pub(super) fn new_zeroed() -> Self {
-        Self(std::ptr::null_mut())
+        Self::Sparse(std::ptr::null_mut())
+    }
+    #[inline(always)]
+    pub(super) fn from_flat(ptr: *mut u8) -> Self {
+        debug_assert!(!ptr.is_null() && ((ptr as usize) & 4095) == 0);
+        Self::Flat(ptr as *mut [u8; 4096])
     }
     #[inline(always)]
     pub(super) fn is_allocated(&self) -> bool {
-        !self.0.is_null()
+        match *self {
+            Self::Sparse(p) => !p.is_null(),
+            Self::Flat(_) => true,
+        }
+    }
+    #[inline(always)]
+    pub(super) fn is_flat(&self) -> bool {
+        matches!(self, Self::Flat(_))
     }
     #[inline(always)]
     pub(super) fn as_read_ptr(&self) -> *const u8 {
-        if self.0.is_null() {
-            ZERO_PAGE.as_ptr()
-        } else {
-            self.0 as *const u8
+        match *self {
+            Self::Sparse(p) if p.is_null() => ZERO_PAGE.as_ptr(),
+            Self::Sparse(p) | Self::Flat(p) => p as *const u8,
         }
     }
-    /// Allocates the 4KB backing buffer on first non-zero write.
-    /// Returns `(ptr, was_zero)` where `was_zero` is true iff allocation just occurred.
+    /// Ensures a writable 4KB backing buffer is available.
+    /// Returns `(ptr, was_zero)` where `was_zero` is true iff a sparse zero page
+    /// was just heap-allocated.
     #[inline(always)]
     pub(super) fn ensure_allocated(&mut self) -> (*mut u8, bool) {
-        if self.0.is_null() {
-            let ptr = Box::into_raw(Box::new([0u8; 4096]));
-            self.0 = ptr;
-            (ptr as *mut u8, true)
-        } else {
-            (self.0 as *mut u8, false)
+        match self {
+            Self::Sparse(p) => {
+                if p.is_null() {
+                    let ptr = Box::into_raw(Box::new([0u8; 4096]));
+                    *p = ptr;
+                    (ptr as *mut u8, true)
+                } else {
+                    (*p as *mut u8, false)
+                }
+            }
+            Self::Flat(p) => (*p as *mut u8, false),
         }
     }
 }
 impl Drop for PageData {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.0));
+        if let Self::Sparse(p) = *self {
+            if !p.is_null() {
+                unsafe {
+                    drop(Box::from_raw(p));
+                }
             }
         }
     }
@@ -495,10 +497,9 @@ impl std::ops::Deref for PageData {
     type Target = [u8; 4096];
     #[inline(always)]
     fn deref(&self) -> &[u8; 4096] {
-        if self.0.is_null() {
-            &ZERO_PAGE
-        } else {
-            unsafe { &*self.0 }
+        match *self {
+            Self::Sparse(p) if p.is_null() => &ZERO_PAGE,
+            Self::Sparse(p) | Self::Flat(p) => unsafe { &*p },
         }
     }
 }
@@ -517,7 +518,10 @@ impl PartialEq for PageData {
 impl Eq for PageData {}
 impl std::fmt::Debug for PageData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("PageData").field(&self.0).finish()
+        match *self {
+            Self::Sparse(p) => f.debug_tuple("PageData::Sparse").field(&p).finish(),
+            Self::Flat(p) => f.debug_tuple("PageData::Flat").field(&p).finish(),
+        }
     }
 }
 
@@ -554,6 +558,8 @@ pub struct Memory {
     execution_stats: Option<Cell<ExecutionStats>>,
     diagnostics: Option<RefCell<diagnostics::Diagnostics>>,
     code_images: BTreeMap<u64, String>,
+    // Declared AFTER `pages` so `PageData::Flat` drops before `FlatArena::munmap`.
+    flat: Option<Arc<crate::ir::memory::FlatArena>>,
 }
 impl Default for Memory {
     fn default() -> Self {
@@ -572,10 +578,101 @@ impl Default for Memory {
             execution_stats: None,
             diagnostics: None,
             code_images: BTreeMap::new(),
+            flat: crate::ir::memory::FlatArena::new().ok().map(Arc::new),
         }
     }
 }
 impl Memory {
+    /// Return `(flat_mem_base, flat_perm_base, flat_arena_size)` for direct lock-free
+    /// flat-arena access in the shared WireIR interpreter, JIT, and BCL HLE fast paths.
+    /// Returns `(null, null, 0)` if the flat arena fell back to sparse-only mode.
+    #[inline]
+    pub fn flat_arena_ptrs(&self) -> (*mut u8, *const u8, u64) {
+        match &self.flat {
+            Some(arena) => arena.flat_arena_ptrs(),
+            None => (std::ptr::null_mut(), std::ptr::null(), 0),
+        }
+    }
+
+    /// Borrow the underlying shared `FlatArena`, if active.
+    #[inline]
+    pub fn flat_arena(&self) -> Option<&Arc<crate::ir::memory::FlatArena>> {
+        self.flat.as_ref()
+    }
+
+    #[inline]
+    pub(super) fn flat_size(&self) -> u64 {
+        self.flat.as_ref().map_or(0, |a| a.size())
+    }
+
+    /// Compute the fast-path `FlatArena::perm_table` byte for a Win64 guest page:
+    /// - `PAGE_GUARD` or `PAGE_NOACCESS` (`permissions == 0`) -> `0` so ALL fast-path
+    ///   accesses miss and hit `x64::Memory`'s exact one-shot guard / fault semantics.
+    /// - Executable or formerly-executable pages (`generation != 0` or `EXECUTE != 0`)
+    ///   strip `WRITE` so flat fast-path writes ALWAYS miss and route through the SMC
+    ///   slow path (`jit_code_epoch` / `TranslationCache` invalidation).
+    /// - Non-code pages mirror exact `READ` / `WRITE` bits.
+    #[inline]
+    pub(super) fn flat_perm_for_page(permissions: u8, protection: u32, generation: u64) -> u8 {
+        if (protection & crate::mem::PAGE_GUARD) != 0 || permissions == 0 {
+            return 0;
+        }
+        let mut bits = permissions & (READ | WRITE | EXECUTE);
+        if generation != 0 || (bits & EXECUTE) != 0 {
+            bits &= !WRITE;
+        }
+        bits
+    }
+
+    /// Compute the host-backing permission bits for `FlatArena` (`mprotect` never maps `PROT_EXEC`).
+    #[inline]
+    pub(super) fn flat_host_perm_for_page(permissions: u8) -> u8 {
+        permissions & (READ | WRITE | EXECUTE)
+    }
+
+    #[inline]
+    pub(super) fn make_page_data(&self, page_base: u64) -> PageData {
+        if let Some(arena) = &self.flat {
+            if let Some(ptr) = arena.page_ptr(page_base) {
+                return PageData::from_flat(ptr);
+            }
+        }
+        PageData::new_zeroed()
+    }
+
+    /// Update `FlatArena` protections across an already-validated mapped page range
+    /// `[start, end)`, coalescing contiguous runs with identical `(fast_perm, host_perm)`.
+    pub(super) fn protect_flat_range(
+        &self,
+        start: u64,
+        end: u64,
+        permissions: u8,
+        protection: u32,
+    ) -> Result<(), String> {
+        let Some(arena) = &self.flat else {
+            return Ok(());
+        };
+        let flat_end = end.min(arena.size());
+        if start >= flat_end {
+            return Ok(());
+        }
+        let host_perm = Self::flat_host_perm_for_page(permissions);
+        let mut run_start = start;
+        let first_gen = self.pages[&start].generation;
+        let mut run_fast = Self::flat_perm_for_page(permissions, protection, first_gen);
+        let mut p = start + PAGE;
+        while p < flat_end {
+            let page_gen = self.pages[&p].generation;
+            let fast = Self::flat_perm_for_page(permissions, protection, page_gen);
+            if fast != run_fast {
+                arena.protect_pages_with_host(run_start, p - run_start, run_fast, host_perm)?;
+                run_start = p;
+                run_fast = fast;
+            }
+            p += PAGE;
+        }
+        arena.protect_pages_with_host(run_start, flat_end - run_start, run_fast, host_perm)
+    }
     /// Select an experimental layout before execution; never reinterpret live slots.
     pub fn set_translation_cache_layout(
         &mut self,
@@ -723,9 +820,6 @@ impl Memory {
     }
     fn invalidate_decode(&mut self) -> u64 {
         self.clear_exec_tlb();
-        if let Some(cache) = self.decoded.get() {
-            cache.bump_segment_epoch();
-        }
         if let Some(stats) = &self.execution_stats {
             let mut value = stats.get();
             value.invalidations += 1;
@@ -738,9 +832,18 @@ impl Memory {
             self.decoded.take();
             // Clear all cached records and restart every live page at one.
             // Zero remains reserved for pages with no executable history.
-            for (page, cached) in self.pages.values_mut_cached() {
+            let flat = self.flat.as_deref();
+            for (addr, page, cached) in self.pages.entries_mut_cached() {
                 page.generation = 1;
                 cached.set(false);
+                if let Some(arena) = flat {
+                    if addr < arena.size() {
+                        arena.set_fast_perm_byte(
+                            addr,
+                            Self::flat_perm_for_page(page.permissions, page.protection.get(), 1),
+                        );
+                    }
+                }
             }
             self.decode_epoch = 1;
         }
@@ -910,7 +1013,7 @@ impl Memory {
                         .get(&(base + PAGE))
                         .is_some_and(|p| p.generation == generations.1)
             {
-                cache.drop_segment_state(segment);
+                drop(segment);
                 return None;
             }
         }
@@ -926,9 +1029,8 @@ impl Memory {
         entry.ir.set(ir);
         cache.instructions[slot].set(instruction);
         cache.generations[slot].set((generations.0, generations.1, identity));
-        entry.checked_ptr.set(segment.checked_ptr());
         let old = cache.segments[slot].replace(segment);
-        cache.drop_segment_state(old);
+        drop(old);
         cache.links[slot].set(link);
         self.diagnostic_request(5, address, true);
         Some((slot, entry))
@@ -1051,7 +1153,7 @@ impl Memory {
                         .map_or_else(SegmentState::single, |s| SegmentState::ready(Box::new(s)));
                 let is_single = !next_state.is_ready();
                 let old = cache.segments[slot].replace(next_state);
-                cache.drop_segment_state(old);
+                drop(old);
                 if is_single {
                     // One-time negative caching retains the ordinary scalar hit
                     // cost for an isolated register operation in a memory loop.
@@ -1196,7 +1298,7 @@ impl Memory {
                 });
                 let is_no_checked = !next_state.is_checked();
                 let old = cache.segments[slot].replace(next_state);
-                cache.drop_segment_state(old);
+                drop(old);
                 if is_no_checked {
                     let entry = &cache.slots[slot];
                     entry.set_ir(
@@ -1210,7 +1312,6 @@ impl Memory {
             if p.is_null() {
                 return Ok(false);
             }
-            cache.slots[slot].checked_ptr.set(p);
             (p, unsafe { (*p).bytes })
         }; // Release cache/page borrows before the checked writes.
         if !allowed(pc, pc + seg_bytes) {
@@ -1233,262 +1334,6 @@ impl Memory {
             }
         }
         result.map(|()| work != 0)
-    }
-    #[cold]
-    #[inline(never)]
-    fn build_register_segment_slot(&self, slot: usize, pc: u64) {
-        let cache = self.decoded.get().unwrap();
-        if cache.segments[slot].raw() == SEG_UNBUILT {
-            let base = pc & !(PAGE - 1);
-            let page = &self.pages[&base];
-            let next_state = super::cpu::ir::RegisterSegment::lower(
-                &page.data[(pc - base) as usize..],
-                pc,
-            )
-            .map_or_else(SegmentState::single, |s| SegmentState::ready(Box::new(s)));
-            let is_single = !next_state.is_ready();
-            let old = cache.segments[slot].replace(next_state);
-            cache.drop_segment_state(old);
-            if is_single {
-                let entry = &cache.slots[slot];
-                entry.set_ir(
-                    entry
-                        .get_ir()
-                        .map(super::cpu::ir::ScalarIr::without_segment),
-                );
-            }
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn build_checked_segment_slot(&self, slot: usize, pc: u64) {
-        let cache = self.decoded.get().unwrap();
-        let raw = cache.segments[slot].raw();
-        if raw == SEG_UNBUILT || raw == SEG_SINGLE {
-            let base = pc & !(PAGE - 1);
-            let page = &self.pages[&base];
-            let next_state = super::cpu::ir::CheckedSegment::lower(
-                &page.data[(pc - base) as usize..],
-                pc,
-                self.has_diagnostics(),
-            )
-            .map_or_else(SegmentState::no_checked, |s| {
-                let b = Box::new(s);
-                cache.slots[slot]
-                    .checked_ptr
-                    .set((&*b) as *const super::cpu::ir::CheckedSegment);
-                SegmentState::checked(b)
-            });
-            let is_no_checked = !next_state.is_checked();
-            let old = cache.segments[slot].replace(next_state);
-            cache.drop_segment_state(old);
-            if is_no_checked {
-                let entry = &cache.slots[slot];
-                entry.checked_ptr.set(std::ptr::null());
-                entry.set_ir(
-                    entry
-                        .get_ir()
-                        .map(super::cpu::ir::ScalarIr::without_checked_segment),
-                );
-            }
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn segment_epoch(&self) -> u64 {
-        self.decoded.get().map_or(0, |c| c.segment_epoch.get())
-    }
-    #[inline(never)]
-    pub(crate) fn resolve_checked_target(
-        &self,
-        next: u64,
-    ) -> Result<Option<*const super::cpu::ir::CheckedSegment>, String> {
-        let Some((slot, entry)) = self.translation_lookup(next) else {
-            return Ok(None);
-        };
-        let Some(ir) = entry.get_ir() else {
-            return Ok(None);
-        };
-        let cur_page = next & !(PAGE - 1);
-        if self.checked_execute_page.get() != Some(cur_page)
-            || (ir.len as u64) > PAGE - (next - cur_page)
-        {
-            self.check_cached_execute(next, ir.len as usize)?;
-        }
-        let cptr = entry.checked_ptr.get();
-        if !cptr.is_null() {
-            return Ok(Some(cptr));
-        }
-        if BUILD_CHECKED_SEGMENTS
-            && ir.checked_segment()
-            && option_env!("WIRE_X64_NO_CHECKED_SEGMENTS").is_none()
-        {
-            self.build_checked_segment_slot(slot, next);
-            let built = self.decoded.get().unwrap().slots[slot].checked_ptr.get();
-            if !built.is_null() {
-                return Ok(Some(built));
-            }
-        }
-        Ok(None)
-    }
-    /// Direct CheckedSegment -> CheckedSegment chained inner loop with 2-way
-    /// inline block links, a 16-entry inline return-address cache (RAS), and
-    /// cross-segment LazyFlags pinned in hardware registers.
-    #[inline(always)]
-    fn run_checked_chain(
-        &mut self,
-        cpu: &mut super::cpu::Cpu64,
-        until: u64,
-        sentinel_floor: u64,
-        first_seg: *const super::cpu::ir::CheckedSegment,
-    ) -> Result<(), String> {
-        let before = cpu.work;
-        let res = super::cpu::ir::CheckedSegment::execute_chain(
-            first_seg,
-            cpu,
-            self,
-            until,
-            sentinel_floor,
-            option_env!("WIRE_X64_NO_LINKS").is_none(),
-        );
-        self.record_executions(true, cpu.work - before);
-        res
-    }
-    /// Single-lookup, direct-chained No-JIT interpreter loop used by `Process64::run`
-    /// when neither AOT nor MonoTrace is active. Returns `Ok(true)` when budget or
-    /// a stop PC (sentinel / gateway) was reached, or `Ok(false)` when `cpu.rip`
-    /// needs fallback decode.
-    pub(crate) fn run_cached_loop(
-        &mut self,
-        cpu: &mut super::cpu::Cpu64,
-        until: u64,
-        sentinel_floor: u64,
-        mut is_stop_pc: impl FnMut(u64) -> bool,
-        mut allowed_range: impl FnMut(u64, u64) -> bool,
-    ) -> Result<bool, String> {
-        if self.decoded.get().is_none() {
-            return Ok(false);
-        }
-        let mut next_hint: Option<usize> = None;
-        let mut last_exec_page: u64 = u64::MAX;
-        while cpu.work < until {
-            let pc = cpu.rip;
-            if pc >= sentinel_floor && is_stop_pc(pc) {
-                return Ok(true);
-            }
-            let slot = if let Some(s) = next_hint.take() {
-                s
-            } else {
-                let Some((s, _)) = self.translation_lookup(pc) else {
-                    return Ok(false);
-                };
-                s
-            };
-            let (ir, cptr, source_identity) = {
-                let cache = self.decoded.get().unwrap();
-                let entry = &cache.slots[slot];
-                let Some(ir) = entry.get_ir() else {
-                    return Ok(false);
-                };
-                (ir, entry.checked_ptr.get(), cache.generations[slot].get().2)
-            };
-            let cur_page = pc & !(PAGE - 1);
-            if cur_page != last_exec_page || (ir.len as u64) > PAGE - (pc - cur_page) {
-                self.check_cached_execute(pc, ir.len as usize)?;
-                if (ir.len as u64) <= PAGE - (pc - cur_page) {
-                    last_exec_page = cur_page;
-                }
-            }
-            let left = until - cpu.work;
-            let mut ran_segment = false;
-            if option_env!("WIRE_X64_NO_SEGMENTS").is_none() {
-                let mut seg_ptr = cptr;
-                if seg_ptr.is_null()
-                    && BUILD_CHECKED_SEGMENTS
-                    && ir.checked_segment()
-                    && option_env!("WIRE_X64_NO_CHECKED_SEGMENTS").is_none()
-                {
-                    self.build_checked_segment_slot(slot, pc);
-                    seg_ptr = self.decoded.get().unwrap().slots[slot].checked_ptr.get();
-                }
-                if !seg_ptr.is_null() {
-                    let seg = unsafe { &*seg_ptr };
-                    if pc + seg.bytes <= sentinel_floor {
-                        let before = cpu.work;
-                        self.run_checked_chain(cpu, until, sentinel_floor, seg_ptr)?;
-                        if cpu.work != before {
-                            last_exec_page = u64::MAX;
-                            continue;
-                        }
-                    } else if allowed_range(pc, pc + seg.bytes) {
-                        let before = cpu.work;
-                        seg.execute(cpu, self, left)?;
-                        let work = cpu.work - before;
-                        if work != 0 {
-                            self.record_executions(true, work);
-                            ran_segment = true;
-                        }
-                    }
-                } else if left >= 2 && ir.register_only() {
-                    if self.decoded.get().unwrap().segments[slot].raw() == SEG_UNBUILT {
-                        self.build_register_segment_slot(slot, pc);
-                    }
-                    let cache = self.decoded.get().unwrap();
-                    if let Some(seg) = unsafe { cache.segments[slot].as_ready() } {
-                        if seg.work() <= left
-                            && (pc + seg.bytes <= sentinel_floor
-                                || allowed_range(pc, pc + seg.bytes))
-                        {
-                            seg.execute(cpu);
-                            self.record_executions(true, seg.work());
-                            ran_segment = true;
-                        }
-                    }
-                }
-            }
-            if !ran_segment {
-                if ir.is_scalar() {
-                    ir.step_scalar(cpu, self)?;
-                    self.record_execution(true);
-                } else {
-                    let w = ir.step_bounded(cpu, self, left)?;
-                    self.record_executions(true, w);
-                }
-                last_exec_page = u64::MAX;
-            }
-            // Direct block chaining: reuse cached link target to bypass hash lookup.
-            let next = cpu.rip;
-            if cpu.work < until
-                && (next < sentinel_floor || !is_stop_pc(next))
-                && option_env!("WIRE_X64_NO_LINKS").is_none()
-            {
-                let cache = self.decoded.get().unwrap();
-                let (linked_pc, linked_slot, linked_identity) = cache.links[slot].get();
-                if linked_pc == next
-                    && linked_slot != u32::MAX
-                    && cache.slots[linked_slot as usize].pc.get() == next
-                    && cache.generations[linked_slot as usize].get().2 == linked_identity as u64
-                {
-                    let ls = linked_slot as usize;
-                    let entry = &cache.slots[ls];
-                    if entry.validation_epoch.get() == self.decode_epoch
-                        || self.refresh_translation(next, ls, entry)
-                    {
-                        next_hint = Some(ls);
-                    }
-                } else if let Some((target, _)) = self.translation_lookup(next) {
-                    let cache = self.decoded.get().unwrap();
-                    if cache.slots[slot].pc.get() == pc
-                        && cache.generations[slot].get().2 == source_identity
-                    {
-                        cache.links[slot].set((next, target as u32, cache.generations[target].get().2 as u32));
-                    }
-                    next_hint = Some(target);
-                } else {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
     }
     pub(crate) fn cache_instruction(&self, instruction: iced_x86::Instruction, bytes: &[u8]) {
         let base = instruction.ip() & !(PAGE - 1);
@@ -1523,7 +1368,6 @@ impl Memory {
                     validation_epoch: Cell::new(0),
                     pc: Cell::new(u64::MAX),
                     ir: Cell::new(super::cpu::ir::ScalarIr::NONE),
-                    checked_ptr: Cell::new(std::ptr::null()),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -1544,7 +1388,6 @@ impl Memory {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             reuse: OnceCell::new(),
-            segment_epoch: Cell::new(1),
             order: if BUILD_FOUR_WAY {
                 (0..4096)
                     .map(|_| Cell::new(0b11100100))
@@ -1562,9 +1405,8 @@ impl Memory {
         entry.pc.set(instruction.ip());
         entry.validation_epoch.set(self.decode_epoch);
         cache.generations[slot].set((generation, second_generation, identity));
-        entry.checked_ptr.set(std::ptr::null());
         let old = cache.segments[slot].replace(SegmentState::unbuilt());
-        cache.drop_segment_state(old);
+        drop(old);
         cache.links[slot].set(LINK_NONE);
         cache.instructions[slot].set(instruction);
         let ir = super::cpu::ir::ScalarIr::lower(&instruction);
@@ -1591,8 +1433,64 @@ impl Memory {
             return Err("AMD64 image mapping overlaps or exceeds capacity".into());
         }
         let executable_changed = other.pages.values().any(|p| p.permissions & EXECUTE != 0);
-        for (address, mut page) in other.pages.into_entries() {
-            page.generation = 0;
+        let other_flat = other.flat.clone();
+        let self_flat = self.flat.clone();
+        let self_flat_size = self.flat_size();
+        let mut buf = [0u8; 4096];
+        let mut committed_flat = Vec::new();
+        let mut migrated = Vec::with_capacity(other.pages.len());
+
+        let result: Result<(), String> = (|| {
+            for (address, mut page) in other.pages.into_entries() {
+                page.generation = 0;
+                let prot = page.protection.get();
+                let fast_perm = Self::flat_perm_for_page(page.permissions, prot, 0);
+                let host_perm = Self::flat_host_perm_for_page(page.permissions);
+                if address < self_flat_size {
+                    let dst_arena = self_flat.as_ref().unwrap();
+                    dst_arena.commit_pages_with_host(address, PAGE, fast_perm, host_perm)?;
+                    committed_flat.push(address);
+                    if page.data.is_flat() {
+                        let src_arena = other_flat
+                            .as_ref()
+                            .expect("flat PageData requires FlatArena");
+                        src_arena.read_bytes_force(address, &mut buf)?;
+                        if buf.iter().any(|&b| b != 0) {
+                            dst_arena.write_bytes_force(address, &buf)?;
+                        }
+                    } else if page.data.is_allocated() {
+                        dst_arena.write_bytes_force(address, &*page.data)?;
+                    }
+                    page.data = PageData::from_flat(dst_arena.page_ptr(address).unwrap());
+                } else if page.data.is_flat() {
+                    let src_arena = other_flat
+                        .as_ref()
+                        .expect("flat PageData requires FlatArena");
+                    src_arena.read_bytes_force(address, &mut buf)?;
+                    let mut sparse = PageData::new_zeroed();
+                    if buf.iter().any(|&b| b != 0) {
+                        let (ptr, _) = sparse.ensure_allocated();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, 4096);
+                        }
+                    }
+                    page.data = sparse;
+                }
+                migrated.push((address, page));
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            if let Some(dst_arena) = &self_flat {
+                for addr in committed_flat {
+                    let _ = dst_arena.decommit_pages(addr, PAGE);
+                }
+            }
+            return Err(err);
+        }
+
+        for (address, page) in migrated {
             self.pages.insert(address, page);
         }
         self.page_addresses.append(&mut other.page_addresses);
@@ -1631,14 +1529,29 @@ impl Memory {
         if !self.free_range(range.start, range.end) {
             return Err("overlapping AMD64 mapping".into());
         }
+        let protection = Self::windows_protection(permissions);
+        if let Some(arena) = &self.flat {
+            let flat_end = range.end.min(arena.size());
+            if range.start < flat_end {
+                let fast_perm = Self::flat_perm_for_page(permissions, protection, 0);
+                let host_perm = Self::flat_host_perm_for_page(permissions);
+                arena.commit_pages_with_host(
+                    range.start,
+                    flat_end - range.start,
+                    fast_perm,
+                    host_perm,
+                )?;
+            }
+        }
         for p in range.step_by(PAGE as usize) {
+            let data = self.make_page_data(p);
             self.page_addresses.insert(p);
             self.pages.insert(
                 p,
                 Page {
-                    data: PageData::new_zeroed(),
+                    data,
                     permissions,
-                    protection: Cell::new(Self::windows_protection(permissions)),
+                    protection: Cell::new(protection),
                     generation: 0,
                 },
             );
@@ -1647,7 +1560,7 @@ impl Memory {
             addr,
             Allocation {
                 end: addr + len,
-                protection: Self::windows_protection(permissions),
+                protection,
                 kind: crate::mem::MEM_PRIVATE,
                 guest: false,
                 protection_locked: false,
@@ -1680,14 +1593,16 @@ impl Memory {
         {
             return Err("unmapped AMD64 protection".into());
         }
-        let mut executable_changed = permissions & EXECUTE != 0;
+        let protection = Self::windows_protection(permissions);
         let inv_start = range.start;
         let inv_end = range.end;
+        self.protect_flat_range(inv_start, inv_end, permissions, protection)?;
+        let mut executable_changed = permissions & EXECUTE != 0;
         for p in range.step_by(PAGE as usize) {
             let page = self.pages.get_mut(&p).unwrap();
             executable_changed |= page.permissions & EXECUTE != 0;
             page.permissions = permissions;
-            page.protection.set(Self::windows_protection(permissions));
+            page.protection.set(protection);
         }
         self.invalidate_mapping_range(inv_start, inv_end, executable_changed);
         Ok(())
@@ -1712,15 +1627,29 @@ impl Memory {
                 .pages
                 .get(&p)
                 .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
-            Self::check_page(page, p, addr, access)?;
+            Self::check_page(self.flat.as_deref(), page, p, addr, access)?;
         }
         Ok(())
     }
     #[inline(always)]
-    fn check_page(page: &Page, base: u64, address: u64, access: u8) -> Result<(), String> {
+    fn check_page(
+        flat: Option<&crate::ir::memory::FlatArena>,
+        page: &Page,
+        base: u64,
+        address: u64,
+        access: u8,
+    ) -> Result<(), String> {
         if page.protection.get() & crate::mem::PAGE_GUARD != 0 {
-            page.protection
-                .set(page.protection.get() & !crate::mem::PAGE_GUARD);
+            let cleared = page.protection.get() & !crate::mem::PAGE_GUARD;
+            page.protection.set(cleared);
+            if let Some(arena) = flat {
+                if base < arena.size() {
+                    arena.set_fast_perm_byte(
+                        base,
+                        Self::flat_perm_for_page(page.permissions, cleared, page.generation),
+                    );
+                }
+            }
             return Err(format!("AMD64 guard-page fault at {base:#x}"));
         }
         if page.permissions & access != access {
@@ -1755,6 +1684,12 @@ impl Memory {
             self.page_addresses.remove(&p);
         }
         self.allocations.remove(&addr);
+        if let Some(arena) = &self.flat {
+            let flat_end = inv_end.min(arena.size());
+            if inv_start < flat_end {
+                let _ = arena.decommit_pages(inv_start, flat_end - inv_start);
+            }
+        }
         self.invalidate_mapping_range(inv_start, inv_end, executable_changed);
         Ok(())
     }
@@ -1837,7 +1772,7 @@ impl Memory {
                 .pages
                 .get(&base)
                 .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
-            Self::check_page(page, base, addr, access)?;
+            Self::check_page(self.flat.as_deref(), page, base, addr, access)?;
             if access == READ {
                 self.read_tlb[Self::tlb_index(base)].set(TlbEntry {
                     base,
@@ -1910,7 +1845,7 @@ impl Memory {
                 .pages
                 .get_mut_cached(&base)
                 .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
-            Self::check_page(page, base, addr, WRITE)?;
+            Self::check_page(self.flat.as_deref(), page, base, addr, WRITE)?;
             if page.generation != 0 {
                 let was_zero = !page.data.is_allocated();
                 let need_invalidate = Self::write_code_bytes(
@@ -2110,6 +2045,55 @@ impl Memory {
         self.write(addr, bytes).ok()?;
         Some(std::ptr::null_mut())
     }
+    /// Return true iff `[addr, addr + len)` is mapped, writable, non-guarded,
+    /// and every touched page is non-code (`generation == 0`). Used by the
+    /// unified `WireIR` backend so code-page / SMC / guard writes exit cleanly
+    /// to `step_fallback` without mutating memory before the exit.
+    pub(crate) fn aot_is_noncode_writable(&self, addr: u64, len: usize) -> bool {
+        let Ok(range) = Self::range(addr, len) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        let first = addr & !(PAGE - 1);
+        let last = (range.end - 1) & !(PAGE - 1);
+        for p in (first..=last).step_by(PAGE as usize) {
+            let Some(page) = self.pages.get(&p) else {
+                return false;
+            };
+            if page.protection.get() & crate::mem::PAGE_GUARD != 0
+                || page.permissions & WRITE == 0
+                || page.generation != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+    /// Return a live host pointer for a single non-guarded page suitable for
+    /// caching in `X64WireEngine`'s software TLB (`JitTlbSlot`).
+    /// Never caches `PAGE_GUARD` pages, never caches `ZERO_PAGE`, and never
+    /// caches executable/SMC pages (`generation != 0`) for writes.
+    pub(crate) fn wire_tlb_page_ptr(&mut self, page_base: u64, write: bool) -> *mut u8 {
+        let base = page_base & !(PAGE - 1);
+        let Some(page) = self.pages.get_mut(&base) else {
+            return std::ptr::null_mut();
+        };
+        if page.protection.get() & crate::mem::PAGE_GUARD != 0 {
+            return std::ptr::null_mut();
+        }
+        if write {
+            if page.permissions & WRITE == 0 || page.generation != 0 {
+                return std::ptr::null_mut();
+            }
+        } else if page.permissions & READ == 0 {
+            return std::ptr::null_mut();
+        }
+        let (ptr, was_zero) = page.data.ensure_allocated();
+        self.refresh_read_tlb_if_allocated(base, ptr, was_zero);
+        ptr
+    }
     #[inline(always)]
     pub(crate) fn read_tlb_ptr(&self) -> *const Cell<TlbEntry> {
         self.read_tlb.as_ptr()
@@ -2145,7 +2129,7 @@ impl Memory {
         if page.generation != 0 {
             return NoncodeStoreResult::Bail;
         }
-        if let Err(e) = Self::check_page(page, base, addr, WRITE) {
+        if let Err(e) = Self::check_page(self.flat.as_deref(), page, base, addr, WRITE) {
             return NoncodeStoreResult::Fault(e);
         }
         if !page.data.is_allocated() && *val == [0u8; 16] {
@@ -2186,7 +2170,7 @@ impl Memory {
         if page.generation != 0 {
             return NoncodeStoreResult::Bail;
         }
-        if let Err(e) = Self::check_page(page, base, addr, WRITE) {
+        if let Err(e) = Self::check_page(self.flat.as_deref(), page, base, addr, WRITE) {
             return NoncodeStoreResult::Fault(e);
         }
         if !page.data.is_allocated() && Self::is_zero_int(size, value) {
@@ -2232,7 +2216,7 @@ impl Memory {
         if page.generation != 0 {
             return NoncodeStoreResult::Bail;
         }
-        if let Err(e) = Self::check_page(page, base, addr, READ) {
+        if let Err(e) = Self::check_page(self.flat.as_deref(), page, base, addr, READ) {
             return NoncodeStoreResult::Fault(e);
         }
         let old = match size {
@@ -2243,7 +2227,7 @@ impl Memory {
             _ => unreachable!(),
         };
         let value = update(old);
-        if let Err(e) = Self::check_page(page, base, addr, WRITE) {
+        if let Err(e) = Self::check_page(self.flat.as_deref(), page, base, addr, WRITE) {
             return NoncodeStoreResult::Fault(e);
         }
         if !page.data.is_allocated() && Self::is_zero_int(size, value) {
@@ -2308,7 +2292,7 @@ impl Memory {
             .pages
             .get(&base)
             .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
-        Self::check_page(page, base, addr, READ)?;
+        Self::check_page(self.flat.as_deref(), page, base, addr, READ)?;
         let ptr = page.data.as_read_ptr() as *mut u8;
         self.read_tlb[Self::tlb_index(base)].set(TlbEntry { base, ptr });
         Ok(match size {
@@ -2365,7 +2349,7 @@ impl Memory {
             .pages
             .get_mut_cached(&base)
             .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
-        Self::check_page(page, base, addr, READ)?;
+        Self::check_page(self.flat.as_deref(), page, base, addr, READ)?;
         let value = match size {
             1 => page.data[start] as u64,
             2 => u16::from_le_bytes(page.data[start..start + 2].try_into().unwrap()) as u64,
@@ -2373,7 +2357,7 @@ impl Memory {
             _ => u64::from_le_bytes(page.data[start..start + 8].try_into().unwrap()),
         };
         let result = update(value);
-        Self::check_page(page, base, addr, WRITE)?;
+        Self::check_page(self.flat.as_deref(), page, base, addr, WRITE)?;
         if page.generation != 0 {
             let was_zero = !page.data.is_allocated();
             let bytes = result.to_le_bytes();
@@ -2466,7 +2450,7 @@ impl Memory {
             .pages
             .get_mut_cached(&base)
             .ok_or_else(|| format!("unmapped AMD64 address {addr:#x}"))?;
-        Self::check_page(page, base, addr, WRITE)?;
+        Self::check_page(self.flat.as_deref(), page, base, addr, WRITE)?;
         if page.generation != 0 {
             let was_zero = !page.data.is_allocated();
             let bytes = value.to_le_bytes();
@@ -2608,8 +2592,8 @@ mod generation_tests {
         assert!(mem.pages.values().all(|p| p.generation != 0));
         assert!(mem
             .pages
-            .values_mut_cached()
-            .all(|(_, cached)| !cached.get()));
+            .entries_mut_cached()
+            .all(|(_, _, cached)| !cached.get()));
         // Cached flags were cleared by wrap-around: writing before executing does
         // not bump decode_epoch again until the page is actually re-cached.
         let before_invalidations = mem.execution_stats().unwrap().invalidations;
@@ -2999,5 +2983,285 @@ mod reuse_tests {
         .unwrap();
         assert!(mem.write_int(guard_base, 8, 0).is_err());
         assert!(!mem.pages.get(&guard_base).unwrap().data.is_allocated());
+    }
+}
+
+#[cfg(test)]
+mod flat_arena_tests {
+    use super::*;
+    use crate::ir::memory::{FLAT_ARENA_SIZE, PROT_R, PROT_W, PROT_X};
+    use crate::mem::{MEM_COMMIT, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+    use crate::x64::cpu::Cpu64;
+
+    #[test]
+    fn flat_arena_backing_mirrors_win32_protections_and_smc_write_stripping() {
+        let mut mem = Memory::default();
+        let (base_ptr, perm_ptr, arena_size) = mem.flat_arena_ptrs();
+        if arena_size == 0 {
+            assert!(base_ptr.is_null() && perm_ptr.is_null());
+            assert!(mem.flat_arena().is_none());
+            return;
+        }
+        assert!(!base_ptr.is_null() && !perm_ptr.is_null());
+        assert_eq!(arena_size, FLAT_ARENA_SIZE);
+        let arena = Arc::clone(mem.flat_arena().expect("active flat arena"));
+
+        // 4 x 4 KiB pages sharing a single 16 KiB Apple Silicon host page.
+        let base = 0x2000_0000u64;
+        assert_eq!(
+            mem.virtual_alloc(base, 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .unwrap(),
+            base
+        );
+        for i in 0..4u64 {
+            let p = base + i * PAGE;
+            assert!(mem.pages[&p].data.is_flat());
+            assert_eq!(arena.perm_byte(p), PROT_R | PROT_W);
+            mem.write_int(p + 16, 8, 0xA000_0000_0000_0000 | i).unwrap();
+        }
+
+        // Direct FlatArena reads/writes share the exact same physical bytes (zero copy).
+        let mut buf = [0u8; 8];
+        arena.read_bytes(base + 16, &mut buf).unwrap();
+        assert_eq!(u64::from_le_bytes(buf), 0xA000_0000_0000_0000);
+        arena
+            .write_bytes(base + 16, &0x1122_3344_5566_7788u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(mem.read_int(base + 16, 8).unwrap(), 0x1122_3344_5566_7788);
+
+        // Protect sibling subpages independently within the same 16 KiB host page:
+        // p0 = RW, p1 = RO, p2 = NOACCESS, p3 = RW.
+        let p0 = base;
+        let p1 = base + PAGE;
+        let p2 = base + 2 * PAGE;
+        let p3 = base + 3 * PAGE;
+        mem.virtual_protect(p1, PAGE, PAGE_READONLY).unwrap();
+        mem.virtual_protect(p2, PAGE, PAGE_NOACCESS).unwrap();
+        assert_eq!(arena.perm_byte(p0), PROT_R | PROT_W);
+        assert_eq!(arena.perm_byte(p1), PROT_R);
+        assert_eq!(arena.perm_byte(p2), 0);
+        assert_eq!(arena.perm_byte(p3), PROT_R | PROT_W);
+        assert!(arena.write_bytes(p1, &[1]).is_err());
+        assert!(arena.read_bytes(p2, &mut buf).is_err());
+        assert!(mem.read_int(p2, 8).is_err());
+        // Sibling p0 must retain full RW.
+        mem.write_int(p0 + 32, 8, 0xCAFE_BABEu64).unwrap();
+        assert_eq!(mem.read_int(p0 + 32, 8).unwrap(), 0xCAFE_BABEu64);
+
+        // Decommit p3 while p0 (RW), p1 (RO), and p2 (NOACCESS) remain mapped in the
+        // same 16 KiB host page: p2's bytes MUST survive intact and recommitted p3 MUST be zeroed.
+        mem.virtual_free(p3, PAGE, 0x4000).unwrap();
+        assert_eq!(arena.perm_byte(p3), 0);
+        assert_eq!(mem.read_int(p0 + 32, 8).unwrap(), 0xCAFE_BABEu64);
+        assert_eq!(mem.read_int(p1 + 16, 8).unwrap(), 0xA000_0000_0000_0001);
+        mem.virtual_protect(p2, PAGE, PAGE_READWRITE).unwrap();
+        assert_eq!(arena.perm_byte(p2), PROT_R | PROT_W);
+        assert_eq!(mem.read_int(p2 + 16, 8).unwrap(), 0xA000_0000_0000_0002);
+        mem.virtual_alloc(p3, PAGE, MEM_COMMIT, PAGE_READWRITE)
+            .unwrap();
+        assert_eq!(arena.perm_byte(p3), PROT_R | PROT_W);
+        assert_eq!(mem.read_int(p3 + 16, 8).unwrap(), 0);
+
+        // PAGE_EXECUTE / PAGE_EXECUTE_READ / PAGE_EXECUTE_READWRITE alignment & SMC safety:
+        let code = 0x2001_0000u64;
+        mem.virtual_alloc(code, PAGE, MEM_RESERVE | MEM_COMMIT, 0x10)
+            .unwrap();
+        assert_eq!(arena.perm_byte(code), PROT_X);
+        assert!(mem.read_int(code, 1).is_err());
+        assert!(mem.write_int(code, 1, 0x90).is_err());
+        assert!(mem.fetch(code, &mut [0u8; 1]).is_ok());
+
+        mem.virtual_protect(code, PAGE, 0x20).unwrap();
+        assert_eq!(arena.perm_byte(code), PROT_R | PROT_X);
+        assert!(mem.read_int(code, 1).is_ok());
+        assert!(mem.write_int(code, 1, 0x90).is_err());
+
+        mem.virtual_protect(code, PAGE, 0x40).unwrap();
+        // SMC safety: WRITE bit is stripped in perm_table so flat fast-path writes route
+        // through slow path, while Memory::write still succeeds directly into FlatArena.
+        assert_eq!(arena.perm_byte(code), PROT_R | PROT_X);
+        assert!(arena.write_bytes(code, &[0x90]).is_err());
+        mem.write(code, &[0xb8, 7, 0, 0, 0]).unwrap();
+        let mut cpu = Cpu64::new(code, 0);
+        cpu.step(&mut mem).unwrap();
+        assert_eq!(cpu.regs[0], 7);
+        // Even after switching formerly-executable page back to PAGE_READWRITE, generation != 0
+        // keeps PROT_W stripped in perm_table so SMC writes never bypass decode invalidation.
+        mem.virtual_protect(code, PAGE, PAGE_READWRITE).unwrap();
+        assert_eq!(arena.perm_byte(code), PROT_R);
+        mem.write(code + 1, &[42]).unwrap();
+        mem.virtual_protect(code, PAGE, 0x20).unwrap();
+        cpu.rip = code;
+        cpu.step(&mut mem).unwrap();
+        assert_eq!(cpu.regs[0], 42);
+    }
+
+    #[test]
+    fn page_guard_forces_flat_miss_and_preserves_one_shot_semantics() {
+        let mut mem = Memory::default();
+        let Some(arena) = mem.flat_arena().cloned() else {
+            return;
+        };
+        let base = 0x2100_0000u64;
+        mem.virtual_alloc(base, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            .unwrap();
+        mem.write_int(base + 64, 8, 0xDEAD_BEEF_CAFE_BABEu64)
+            .unwrap();
+        assert_eq!(arena.perm_byte(base), PROT_R | PROT_W);
+
+        // Arming PAGE_GUARD MUST zero perm_table so all flat fast paths miss.
+        mem.virtual_protect(base, PAGE, PAGE_READWRITE | PAGE_GUARD)
+            .unwrap();
+        assert_eq!(arena.perm_byte(base), 0);
+        let mut tmp = [0u8; 8];
+        assert!(arena.read_bytes(base + 64, &mut tmp).is_err());
+        assert!(arena.write_bytes(base + 64, &tmp).is_err());
+
+        // Non-consuming probes must NOT consume PAGE_GUARD or alter perm_table.
+        assert!(mem.observe(base + 64, &mut tmp).is_err());
+        assert!(mem.aot_read_checked(base + 64, &mut tmp).is_none());
+        assert!(mem.aot_write_checked(base + 64, &tmp).is_none());
+        assert!(mem.wire_tlb_page_ptr(base, false).is_null());
+        assert!(mem.wire_tlb_page_ptr(base, true).is_null());
+        let qi = mem.virtual_query(base).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(qi[36..40].try_into().unwrap()),
+            PAGE_READWRITE | PAGE_GUARD
+        );
+        assert_eq!(arena.perm_byte(base), 0);
+
+        // First checked guest access delivers exact one-shot guard fault and restores perm_table.
+        assert!(mem
+            .read_int(base + 64, 8)
+            .unwrap_err()
+            .contains("guard-page"));
+        assert_eq!(arena.perm_byte(base), PROT_R | PROT_W);
+        assert_eq!(mem.read_int(base + 64, 8).unwrap(), 0xDEAD_BEEF_CAFE_BABEu64);
+        arena.read_bytes(base + 64, &mut tmp).unwrap();
+        assert_eq!(u64::from_le_bytes(tmp), 0xDEAD_BEEF_CAFE_BABEu64);
+
+        // Guarded RWX page restores PROT_R | PROT_X (NOT PROT_W) after one-shot clear.
+        mem.virtual_protect(base, PAGE, 0x40 | PAGE_GUARD).unwrap();
+        assert_eq!(arena.perm_byte(base), 0);
+        assert!(mem.read_int(base, 1).unwrap_err().contains("guard-page"));
+        assert_eq!(arena.perm_byte(base), PROT_R | PROT_X);
+    }
+
+    #[test]
+    fn flat_and_sparse_cross_boundary_read_write_protect_unmap_and_merge() {
+        let mut mem = Memory::default();
+        let Some(arena) = mem.flat_arena().cloned() else {
+            return;
+        };
+        let lo = FLAT_ARENA_SIZE - PAGE;
+        let hi = FLAT_ARENA_SIZE;
+        mem.map(lo, 2 * PAGE, READ | WRITE).unwrap();
+        assert!(mem.pages[&lo].data.is_flat());
+        assert!(!mem.pages[&hi].data.is_flat());
+        assert_eq!(arena.perm_byte(lo), PROT_R | PROT_W);
+
+        // Cross-boundary write & read straddling FLAT_ARENA_SIZE.
+        let payload: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(3));
+        mem.write(hi - 16, &payload).unwrap();
+        let mut out = [0u8; 32];
+        mem.read(hi - 16, &mut out).unwrap();
+        assert_eq!(out, payload);
+
+        let mut flat_half = [0u8; 16];
+        arena.read_bytes(hi - 16, &mut flat_half).unwrap();
+        assert_eq!(flat_half, payload[..16]);
+
+        // Cross-boundary modify_int straddling FLAT_ARENA_SIZE - 4 .. FLAT_ARENA_SIZE + 4.
+        let before = mem.read_int(hi - 4, 8).unwrap();
+        mem.modify_int(hi - 4, 8, |v| v.wrapping_add(0x0102_0304_0506_0708))
+            .unwrap();
+        assert_eq!(
+            mem.read_int(hi - 4, 8).unwrap(),
+            before.wrapping_add(0x0102_0304_0506_0708)
+        );
+
+        // Making the sparse upper page RO makes cross-boundary writes fail atomically
+        // without mutating the lower flat page.
+        mem.protect(hi, PAGE, READ).unwrap();
+        let lo_before = mem.read_int(hi - 8, 8).unwrap();
+        assert!(mem.write(hi - 8, &[0xFF; 16]).is_err());
+        assert_eq!(mem.read_int(hi - 8, 8).unwrap(), lo_before);
+
+        // Unmap across the boundary clears flat perm byte and removes both pages.
+        mem.unmap(lo, 2 * PAGE).unwrap();
+        assert_eq!(arena.perm_byte(lo), 0);
+        assert!(mem.read_int(lo, 1).is_err());
+        assert!(mem.read_int(hi, 1).is_err());
+
+        // Merge from another Memory containing both flat (RW + NOACCESS) and sparse pages;
+        // dropping `other` must never leave dangling pointers in `mem`.
+        let mut other = Memory::default();
+        let other_flat_rw = 0x2200_0000u64;
+        let other_flat_na = 0x2200_1000u64;
+        let other_sparse = FLAT_ARENA_SIZE + 0x20000;
+        other.map(other_flat_rw, 2 * PAGE, READ | WRITE).unwrap();
+        other.write_int(other_flat_rw + 8, 8, 0xABCD_1234).unwrap();
+        other.write_int(other_flat_na + 8, 8, 0x5678_EF01).unwrap();
+        other
+            .virtual_protect(other_flat_na, PAGE, PAGE_NOACCESS)
+            .unwrap();
+        other.map(other_sparse, PAGE, READ | WRITE).unwrap();
+        other.write_int(other_sparse + 16, 8, 0x9988_7766).unwrap();
+
+        mem.merge(other).unwrap();
+        assert!(mem.pages[&other_flat_rw].data.is_flat());
+        assert_eq!(arena.perm_byte(other_flat_rw), PROT_R | PROT_W);
+        assert_eq!(arena.perm_byte(other_flat_na), 0);
+        assert_eq!(mem.read_int(other_flat_rw + 8, 8).unwrap(), 0xABCD_1234);
+        assert!(mem.read_int(other_flat_na + 8, 8).is_err());
+        mem.virtual_protect(other_flat_na, PAGE, PAGE_READWRITE)
+            .unwrap();
+        assert_eq!(mem.read_int(other_flat_na + 8, 8).unwrap(), 0x5678_EF01);
+        assert_eq!(mem.read_int(other_sparse + 16, 8).unwrap(), 0x9988_7766);
+    }
+
+    #[test]
+    fn default_virtual_alloc_uses_flat_window_while_high_addresses_use_sparse() {
+        let mut mem = Memory::default();
+        let Some(arena) = mem.flat_arena().cloned() else {
+            return;
+        };
+        let flat_lo = 0x1000_0000u64;
+        let flat_hi = FLAT_ARENA_SIZE - 0x1000_0000;
+
+        // VirtualAlloc(NULL) lands inside flat window and is FlatArena-backed.
+        let va = mem
+            .virtual_alloc(0, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            .unwrap();
+        assert!(va >= flat_lo && va + 8192 <= flat_hi);
+        assert!(mem.pages[&va].data.is_flat());
+        assert_eq!(arena.perm_byte(va), PROT_R | PROT_W);
+
+        // Explicit caller address >= FLAT_ARENA_SIZE is honored via sparse fallback.
+        let high = 0x4_0000_0000u64;
+        assert_eq!(
+            mem.virtual_alloc(high, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .unwrap(),
+            high
+        );
+        assert!(!mem.pages[&high].data.is_flat());
+        mem.write_int(high + 8, 8, 0x4242).unwrap();
+        assert_eq!(mem.read_int(high + 8, 8).unwrap(), 0x4242);
+
+        // MEM_TOP_DOWN still allocates near USER_END (>= FLAT_ARENA_SIZE).
+        let top = mem.virtual_alloc(0, PAGE, 0x103000, PAGE_READWRITE).unwrap();
+        assert!(top >= FLAT_ARENA_SIZE);
+        assert!(!mem.pages[&top].data.is_flat());
+
+        // File view in flat window stays RO for guest while update_file_view succeeds.
+        let view = mem.map_file_view(0, b"hello world").unwrap();
+        assert!(view >= flat_lo && view < flat_hi);
+        assert_eq!(arena.perm_byte(view), PROT_R);
+        assert!(mem.write_int(view, 1, b'X' as u64).is_err());
+        mem.update_file_view(view, 6, b"WIRE!").unwrap();
+        assert_eq!(arena.perm_byte(view), PROT_R);
+        let mut s = [0u8; 11];
+        mem.read(view, &mut s).unwrap();
+        assert_eq!(&s, b"hello WIRE!");
     }
 }
