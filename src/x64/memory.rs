@@ -15,6 +15,18 @@ pub const EXECUTE: u8 = 4;
 const USER_END: u64 = 1 << 47;
 const COMMIT_BYTE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const MAPPING_BYTE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// High-address Win64X64 `FlatArena` guest base (`> u32::MAX`):
+/// - Desktop/macOS/Linux/Android (4 GiB `FLAT_ARENA_SIZE`): `[0x1_0000_0000, 0x2_0000_0000)`
+///   covers `VirtualAlloc(NULL)` (`0x1_1000_0000+`), `main.exe` (`0x1_4000_0000`),
+///   `GameAssembly.dll` (`0x1_8000_0000`), and `Pages::allocate` heap (`0x1_C000_0000+`).
+/// - iOS (2 GiB `FLAT_ARENA_SIZE`): `[0x1_4000_0000, 0x1_C000_0000)` covers `main.exe`,
+///   `VirtualAlloc(NULL)` (`0x1_5000_0000+`), `GameAssembly.dll` (`0x1_8000_0000`),
+///   and `Pages::allocate` heap (`0x1_B100_0000+`).
+#[cfg(not(target_os = "ios"))]
+pub const X64_FLAT_GUEST_BASE: u64 = 0x1_0000_0000;
+#[cfg(target_os = "ios")]
+pub const X64_FLAT_GUEST_BASE: u64 = 0x1_4000_0000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslationCacheLayout {
     Direct16K,
@@ -578,7 +590,9 @@ impl Default for Memory {
             execution_stats: None,
             diagnostics: None,
             code_images: BTreeMap::new(),
-            flat: crate::ir::memory::FlatArena::new().ok().map(Arc::new),
+            flat: crate::ir::memory::FlatArena::with_guest_base(X64_FLAT_GUEST_BASE)
+                .ok()
+                .map(Arc::new),
         }
     }
 }
@@ -594,6 +608,12 @@ impl Memory {
         }
     }
 
+    /// Guest virtual base address corresponding to `flat_arena_ptrs().0` (`0` if disabled).
+    #[inline]
+    pub fn flat_guest_base(&self) -> u64 {
+        self.flat.as_ref().map_or(0, |a| a.guest_base())
+    }
+
     /// Borrow the underlying shared `FlatArena`, if active.
     #[inline]
     pub fn flat_arena(&self) -> Option<&Arc<crate::ir::memory::FlatArena>> {
@@ -601,8 +621,43 @@ impl Memory {
     }
 
     #[inline]
-    pub(super) fn flat_size(&self) -> u64 {
-        self.flat.as_ref().map_or(0, |a| a.size())
+    pub(super) fn flat_bounds(&self) -> Option<(u64, u64)> {
+        let arena = self.flat.as_ref()?;
+        let size = arena.size();
+        if size == 0 {
+            None
+        } else {
+            Some((arena.guest_base(), arena.guest_end()))
+        }
+    }
+
+    #[inline]
+    pub(super) fn flat_intersect(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let (lo, hi) = self.flat_bounds()?;
+        let s = start.max(lo);
+        let e = end.min(hi);
+        (s < e).then_some((s, e))
+    }
+
+    /// Dedicated high-address (`> u32::MAX`) `FlatArena` heap window for Win64 `Pages::allocate`
+    /// (`HeapAlloc` / `LocalAlloc` / `CoTaskMemAlloc` / `SysAllocString`), placed cleanly above
+    /// `GameAssembly.dll` (`0x1_8000_0000`) and test DLL bases (`0x1_A000_0000`/`0x1_B000_0000`).
+    #[inline]
+    pub(crate) fn flat_heap_window(&self) -> Option<(u64, u64)> {
+        let (lo, hi) = self.flat_bounds()?;
+        let size = hi - lo;
+        #[cfg(not(target_os = "ios"))]
+        {
+            let start = lo.checked_add(0xC000_0000)?;
+            let end = hi.checked_sub(0x1000_0000)?;
+            (size >= 0xE000_0000 && start < end).then_some((start, end))
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let start = lo.checked_add(0x7100_0000)?;
+            let end = hi.checked_sub(0x0200_0000)?;
+            (size >= 0x7400_0000 && start < end).then_some((start, end))
+        }
     }
 
     /// Compute the fast-path `FlatArena::perm_table` byte for a Win64 guest page:
@@ -649,18 +704,15 @@ impl Memory {
         permissions: u8,
         protection: u32,
     ) -> Result<(), String> {
-        let Some(arena) = &self.flat else {
+        let Some((flat_start, flat_end)) = self.flat_intersect(start, end) else {
             return Ok(());
         };
-        let flat_end = end.min(arena.size());
-        if start >= flat_end {
-            return Ok(());
-        }
+        let arena = self.flat.as_ref().unwrap();
         let host_perm = Self::flat_host_perm_for_page(permissions);
-        let mut run_start = start;
-        let first_gen = self.pages[&start].generation;
+        let mut run_start = flat_start;
+        let first_gen = self.pages[&flat_start].generation;
         let mut run_fast = Self::flat_perm_for_page(permissions, protection, first_gen);
-        let mut p = start + PAGE;
+        let mut p = flat_start + PAGE;
         while p < flat_end {
             let page_gen = self.pages[&p].generation;
             let fast = Self::flat_perm_for_page(permissions, protection, page_gen);
@@ -837,7 +889,7 @@ impl Memory {
                 page.generation = 1;
                 cached.set(false);
                 if let Some(arena) = flat {
-                    if addr < arena.size() {
+                    if arena.contains_addr(addr) {
                         arena.set_fast_perm_byte(
                             addr,
                             Self::flat_perm_for_page(page.permissions, page.protection.get(), 1),
@@ -1435,7 +1487,6 @@ impl Memory {
         let executable_changed = other.pages.values().any(|p| p.permissions & EXECUTE != 0);
         let other_flat = other.flat.clone();
         let self_flat = self.flat.clone();
-        let self_flat_size = self.flat_size();
         let mut buf = [0u8; 4096];
         let mut committed_flat = Vec::new();
         let mut migrated = Vec::with_capacity(other.pages.len());
@@ -1446,7 +1497,7 @@ impl Memory {
                 let prot = page.protection.get();
                 let fast_perm = Self::flat_perm_for_page(page.permissions, prot, 0);
                 let host_perm = Self::flat_host_perm_for_page(page.permissions);
-                if address < self_flat_size {
+                if self_flat.as_ref().is_some_and(|a| a.contains_addr(address)) {
                     let dst_arena = self_flat.as_ref().unwrap();
                     dst_arena.commit_pages_with_host(address, PAGE, fast_perm, host_perm)?;
                     committed_flat.push(address);
@@ -1530,18 +1581,16 @@ impl Memory {
             return Err("overlapping AMD64 mapping".into());
         }
         let protection = Self::windows_protection(permissions);
-        if let Some(arena) = &self.flat {
-            let flat_end = range.end.min(arena.size());
-            if range.start < flat_end {
-                let fast_perm = Self::flat_perm_for_page(permissions, protection, 0);
-                let host_perm = Self::flat_host_perm_for_page(permissions);
-                arena.commit_pages_with_host(
-                    range.start,
-                    flat_end - range.start,
-                    fast_perm,
-                    host_perm,
-                )?;
-            }
+        if let Some((flat_start, flat_end)) = self.flat_intersect(range.start, range.end) {
+            let arena = self.flat.as_ref().unwrap();
+            let fast_perm = Self::flat_perm_for_page(permissions, protection, 0);
+            let host_perm = Self::flat_host_perm_for_page(permissions);
+            arena.commit_pages_with_host(
+                flat_start,
+                flat_end - flat_start,
+                fast_perm,
+                host_perm,
+            )?;
         }
         for p in range.step_by(PAGE as usize) {
             let data = self.make_page_data(p);
@@ -1643,7 +1692,7 @@ impl Memory {
             let cleared = page.protection.get() & !crate::mem::PAGE_GUARD;
             page.protection.set(cleared);
             if let Some(arena) = flat {
-                if base < arena.size() {
+                if arena.contains_addr(base) {
                     arena.set_fast_perm_byte(
                         base,
                         Self::flat_perm_for_page(page.permissions, cleared, page.generation),
@@ -1684,11 +1733,9 @@ impl Memory {
             self.page_addresses.remove(&p);
         }
         self.allocations.remove(&addr);
-        if let Some(arena) = &self.flat {
-            let flat_end = inv_end.min(arena.size());
-            if inv_start < flat_end {
-                let _ = arena.decommit_pages(inv_start, flat_end - inv_start);
-            }
+        if let Some((flat_start, flat_end)) = self.flat_intersect(inv_start, inv_end) {
+            let arena = self.flat.as_ref().unwrap();
+            let _ = arena.decommit_pages(flat_start, flat_end - flat_start);
         }
         self.invalidate_mapping_range(inv_start, inv_end, executable_changed);
         Ok(())
@@ -3004,10 +3051,13 @@ mod flat_arena_tests {
         }
         assert!(!base_ptr.is_null() && !perm_ptr.is_null());
         assert_eq!(arena_size, FLAT_ARENA_SIZE);
+        let gbase = mem.flat_guest_base();
+        assert_eq!(gbase, X64_FLAT_GUEST_BASE);
+        assert!(gbase > u32::MAX as u64);
         let arena = Arc::clone(mem.flat_arena().expect("active flat arena"));
 
-        // 4 x 4 KiB pages sharing a single 16 KiB Apple Silicon host page.
-        let base = 0x2000_0000u64;
+        // 4 x 4 KiB pages sharing a single 16 KiB Apple Silicon host page inside high-base window.
+        let base = gbase + 0x2000_0000u64;
         assert_eq!(
             mem.virtual_alloc(base, 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
                 .unwrap(),
@@ -3063,7 +3113,7 @@ mod flat_arena_tests {
         assert_eq!(mem.read_int(p3 + 16, 8).unwrap(), 0);
 
         // PAGE_EXECUTE / PAGE_EXECUTE_READ / PAGE_EXECUTE_READWRITE alignment & SMC safety:
-        let code = 0x2001_0000u64;
+        let code = gbase + 0x2001_0000u64;
         mem.virtual_alloc(code, PAGE, MEM_RESERVE | MEM_COMMIT, 0x10)
             .unwrap();
         assert_eq!(arena.perm_byte(code), PROT_X);
@@ -3102,7 +3152,8 @@ mod flat_arena_tests {
         let Some(arena) = mem.flat_arena().cloned() else {
             return;
         };
-        let base = 0x2100_0000u64;
+        let gbase = mem.flat_guest_base();
+        let base = gbase + 0x2100_0000u64;
         mem.virtual_alloc(base, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
             .unwrap();
         mem.write_int(base + 64, 8, 0xDEAD_BEEF_CAFE_BABEu64)
@@ -3153,14 +3204,16 @@ mod flat_arena_tests {
         let Some(arena) = mem.flat_arena().cloned() else {
             return;
         };
-        let lo = FLAT_ARENA_SIZE - PAGE;
-        let hi = FLAT_ARENA_SIZE;
+        let gbase = mem.flat_guest_base();
+        let gend = gbase + FLAT_ARENA_SIZE;
+        let lo = gend - PAGE;
+        let hi = gend;
         mem.map(lo, 2 * PAGE, READ | WRITE).unwrap();
         assert!(mem.pages[&lo].data.is_flat());
         assert!(!mem.pages[&hi].data.is_flat());
         assert_eq!(arena.perm_byte(lo), PROT_R | PROT_W);
 
-        // Cross-boundary write & read straddling FLAT_ARENA_SIZE.
+        // Cross-boundary write & read straddling `guest_base + FLAT_ARENA_SIZE`.
         let payload: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(3));
         mem.write(hi - 16, &payload).unwrap();
         let mut out = [0u8; 32];
@@ -3171,7 +3224,7 @@ mod flat_arena_tests {
         arena.read_bytes(hi - 16, &mut flat_half).unwrap();
         assert_eq!(flat_half, payload[..16]);
 
-        // Cross-boundary modify_int straddling FLAT_ARENA_SIZE - 4 .. FLAT_ARENA_SIZE + 4.
+        // Cross-boundary modify_int straddling upper arena edge.
         let before = mem.read_int(hi - 4, 8).unwrap();
         mem.modify_int(hi - 4, 8, |v| v.wrapping_add(0x0102_0304_0506_0708))
             .unwrap();
@@ -3187,18 +3240,33 @@ mod flat_arena_tests {
         assert!(mem.write(hi - 8, &[0xFF; 16]).is_err());
         assert_eq!(mem.read_int(hi - 8, 8).unwrap(), lo_before);
 
-        // Unmap across the boundary clears flat perm byte and removes both pages.
+        // Unmap across the upper boundary clears flat perm byte and removes both pages.
         mem.unmap(lo, 2 * PAGE).unwrap();
         assert_eq!(arena.perm_byte(lo), 0);
         assert!(mem.read_int(lo, 1).is_err());
         assert!(mem.read_int(hi, 1).is_err());
 
+        // Cross-boundary mapping straddling the LOWER `guest_base` edge (`[gbase - PAGE, gbase + PAGE)`).
+        let below = gbase - PAGE;
+        mem.map(below, 2 * PAGE, READ | WRITE).unwrap();
+        assert!(!mem.pages[&below].data.is_flat());
+        assert!(mem.pages[&gbase].data.is_flat());
+        assert_eq!(arena.perm_byte(below), 0);
+        assert_eq!(arena.perm_byte(gbase), PROT_R | PROT_W);
+        mem.write(gbase - 16, &payload).unwrap();
+        mem.read(gbase - 16, &mut out).unwrap();
+        assert_eq!(out, payload);
+        arena.read_bytes(gbase, &mut flat_half).unwrap();
+        assert_eq!(flat_half, payload[16..]);
+        mem.unmap(below, 2 * PAGE).unwrap();
+        assert_eq!(arena.perm_byte(gbase), 0);
+
         // Merge from another Memory containing both flat (RW + NOACCESS) and sparse pages;
         // dropping `other` must never leave dangling pointers in `mem`.
         let mut other = Memory::default();
-        let other_flat_rw = 0x2200_0000u64;
-        let other_flat_na = 0x2200_1000u64;
-        let other_sparse = FLAT_ARENA_SIZE + 0x20000;
+        let other_flat_rw = gbase + 0x2200_0000u64;
+        let other_flat_na = gbase + 0x2200_1000u64;
+        let other_sparse = gend + 0x20000;
         other.map(other_flat_rw, 2 * PAGE, READ | WRITE).unwrap();
         other.write_int(other_flat_rw + 8, 8, 0xABCD_1234).unwrap();
         other.write_int(other_flat_na + 8, 8, 0x5678_EF01).unwrap();
@@ -3226,18 +3294,36 @@ mod flat_arena_tests {
         let Some(arena) = mem.flat_arena().cloned() else {
             return;
         };
-        let flat_lo = 0x1000_0000u64;
-        let flat_hi = FLAT_ARENA_SIZE - 0x1000_0000;
+        let gbase = mem.flat_guest_base();
+        let flat_lo = gbase + 0x1000_0000u64;
+        let flat_mid = gbase + (FLAT_ARENA_SIZE / 2);
 
-        // VirtualAlloc(NULL) lands inside flat window and is FlatArena-backed.
+        // VirtualAlloc(NULL) lands > u32::MAX inside the flat window and is FlatArena-backed.
         let va = mem
             .virtual_alloc(0, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
             .unwrap();
-        assert!(va >= flat_lo && va + 8192 <= flat_hi);
+        assert!(va > u32::MAX as u64);
+        assert!(va >= flat_lo && va + 8192 <= flat_mid);
         assert!(mem.pages[&va].data.is_flat());
         assert_eq!(arena.perm_byte(va), PROT_R | PROT_W);
 
-        // Explicit caller address >= FLAT_ARENA_SIZE is honored via sparse fallback.
+        // Standard Win64 GameAssembly.dll image base (0x1_8000_0000) is inside the flat window!
+        let game_asm = 0x1_8000_0000u64;
+        mem.map_image(game_asm, PAGE, READ | EXECUTE).unwrap();
+        assert!(mem.pages[&game_asm].data.is_flat());
+        assert_eq!(arena.perm_byte(game_asm), PROT_R | PROT_X);
+
+        // Explicit caller address < guest_base (low 32-bit) AND >= guest_end use sparse fallback.
+        let low = 0x2000_0000u64;
+        assert_eq!(
+            mem.virtual_alloc(low, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .unwrap(),
+            low
+        );
+        assert!(!mem.pages[&low].data.is_flat());
+        mem.write_int(low + 8, 8, 0x1337).unwrap();
+        assert_eq!(mem.read_int(low + 8, 8).unwrap(), 0x1337);
+
         let high = 0x4_0000_0000u64;
         assert_eq!(
             mem.virtual_alloc(high, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
@@ -3248,14 +3334,15 @@ mod flat_arena_tests {
         mem.write_int(high + 8, 8, 0x4242).unwrap();
         assert_eq!(mem.read_int(high + 8, 8).unwrap(), 0x4242);
 
-        // MEM_TOP_DOWN still allocates near USER_END (>= FLAT_ARENA_SIZE).
+        // MEM_TOP_DOWN still allocates near USER_END (>= guest_end).
         let top = mem.virtual_alloc(0, PAGE, 0x103000, PAGE_READWRITE).unwrap();
-        assert!(top >= FLAT_ARENA_SIZE);
+        assert!(top >= gbase + FLAT_ARENA_SIZE);
         assert!(!mem.pages[&top].data.is_flat());
 
-        // File view in flat window stays RO for guest while update_file_view succeeds.
+        // File view in flat window stays > u32::MAX and RO for guest while update_file_view succeeds.
         let view = mem.map_file_view(0, b"hello world").unwrap();
-        assert!(view >= flat_lo && view < flat_hi);
+        assert!(view > u32::MAX as u64);
+        assert!(view >= flat_lo && view < flat_mid);
         assert_eq!(arena.perm_byte(view), PROT_R);
         assert!(mem.write_int(view, 1, b'X' as u64).is_err());
         mem.update_file_view(view, 6, b"WIRE!").unwrap();

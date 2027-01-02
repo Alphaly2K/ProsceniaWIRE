@@ -270,6 +270,9 @@ struct FlatArenaMeta {
 pub struct FlatArena {
     /// Base pointer of the `mmap` reservation (`null_mut()` when disabled).
     base: *mut u8,
+    /// 4 KiB-aligned guest virtual base address corresponding to `base + 0` (`0` for ARM64,
+    /// non-zero e.g. `0x1_0000_0000` for Win64X64 high-address window).
+    guest_base: u64,
     /// Virtual size in bytes (`0` when disabled, otherwise `FLAT_ARENA_SIZE`).
     size: u64,
     /// Host OS page size in bytes (`4096` on Linux/x86_64, `16384` on Apple Silicon / iOS).
@@ -292,6 +295,7 @@ impl FlatArena {
     fn disabled() -> Self {
         Self {
             base: std::ptr::null_mut(),
+            guest_base: 0,
             size: 0,
             host_page_size: PAGE_SIZE_USIZE,
             perm_table: Vec::new().into_boxed_slice(),
@@ -301,9 +305,26 @@ impl FlatArena {
         }
     }
 
-    /// Reserve a new contiguous pure-RW flat arena of `FLAT_ARENA_SIZE` bytes using
-    /// `PROT_NONE | MAP_PRIVATE | MAP_ANON` (zero RSS, zero `PROT_EXEC` / `MAP_JIT`).
+    /// Reserve a new zero-based contiguous pure-RW flat arena of `FLAT_ARENA_SIZE` bytes
+    /// using `PROT_NONE | MAP_PRIVATE | MAP_ANON` (zero RSS, zero `PROT_EXEC` / `MAP_JIT`).
     pub fn new() -> Result<Self, String> {
+        Self::with_guest_base(0)
+    }
+
+    /// Reserve a new contiguous pure-RW flat arena covering `[guest_base, guest_base + FLAT_ARENA_SIZE)`
+    /// using `PROT_NONE | MAP_PRIVATE | MAP_ANON` (zero RSS, zero `PROT_EXEC` / `MAP_JIT`).
+    /// `guest_base` MUST be 4 KiB page-aligned and `guest_base + FLAT_ARENA_SIZE` must not overflow.
+    pub fn with_guest_base(guest_base: u64) -> Result<Self, String> {
+        if (guest_base & PAGE_MASK) != 0 {
+            return Err(format!(
+                "flat arena guest_base {guest_base:#x} is not 4 KiB aligned"
+            ));
+        }
+        if guest_base.checked_add(FLAT_ARENA_SIZE).is_none() {
+            return Err(format!(
+                "flat arena range [{guest_base:#x}, +{FLAT_ARENA_SIZE:#x}) overflows u64"
+            ));
+        }
         #[cfg(unix)]
         {
             // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
@@ -344,6 +365,7 @@ impl FlatArena {
             let page_count = (size / PAGE_SIZE) as usize;
             Ok(Self {
                 base: ptr as *mut u8,
+                guest_base,
                 size,
                 host_page_size,
                 perm_table: alloc_zeroed_atomic_u8_slice(page_count),
@@ -362,10 +384,62 @@ impl FlatArena {
         Self::new().unwrap_or_else(|_| Self::disabled())
     }
 
+    /// Guest virtual base address mapped to `base_ptr() + 0` (`0` for zero-based ARM64 arenas).
+    #[inline]
+    pub fn guest_base(&self) -> u64 {
+        self.guest_base
+    }
+
+    /// Exclusive upper guest virtual address `guest_base() + size()` (`0` if disabled).
+    #[inline]
+    pub fn guest_end(&self) -> u64 {
+        self.guest_base.saturating_add(self.size)
+    }
+
     /// Virtual size of the flat arena in bytes (`0` if disabled).
     #[inline]
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Returns `true` iff `ea` lies inside `[guest_base, guest_base + size)`.
+    #[inline]
+    pub fn contains_addr(&self, ea: u64) -> bool {
+        ea.checked_sub(self.guest_base)
+            .is_some_and(|off| off < self.size)
+    }
+
+    /// Translate guest address `ea` into an arena byte offset `[0, self.size)`.
+    #[inline]
+    fn translate_addr(&self, ea: u64) -> Option<u64> {
+        let off = ea.checked_sub(self.guest_base)?;
+        if off < self.size {
+            Some(off)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn translate_range(&self, addr: u64, len: u64, op: &str) -> Result<(u64, u64), String> {
+        let off = addr.checked_sub(self.guest_base).ok_or_else(|| {
+            format!(
+                "flat arena {op}: addr {addr:#x} below guest_base {:#x}",
+                self.guest_base
+            )
+        })?;
+        let end_off = off
+            .checked_add(len)
+            .ok_or_else(|| format!("flat arena {op}: overflow addr={addr:#x} len={len:#x}"))?;
+        if end_off > self.size {
+            return Err(format!(
+                "flat arena {op}: range [{addr:#x}, {:#x}) exceeds arena [{:#x}, {:#x})",
+                addr.wrapping_add(len),
+                self.guest_base,
+                self.guest_end()
+            ));
+        }
+        Ok((off, end_off))
     }
 
     /// Base host pointer of the flat arena (`null_mut()` if disabled).
@@ -389,23 +463,24 @@ impl FlatArena {
         }
     }
 
-    /// Return the direct host pointer for a 4 KiB-aligned guest page inside `[0, self.size)`.
+    /// Return the direct host pointer for a 4 KiB-aligned guest page inside
+    /// `[guest_base, guest_base + size)`.
     #[inline]
     pub fn page_ptr(&self, page_base: u64) -> Option<*mut u8> {
-        if page_base < self.size && (page_base & PAGE_MASK) == 0 {
-            // SAFETY: `page_base < self.size` lies inside the mmap reservation.
-            Some(unsafe { self.base.add(page_base as usize) })
-        } else {
-            None
+        if (page_base & PAGE_MASK) != 0 {
+            return None;
         }
+        let off = self.translate_addr(page_base)?;
+        // SAFETY: `off < self.size` lies inside the mmap reservation.
+        Some(unsafe { self.base.add(off as usize) })
     }
 
     /// Lock-free load of the fast-path permission byte for `page_base` (`0` if out of bounds).
     #[inline]
     pub fn perm_byte(&self, page_base: u64) -> u8 {
-        if page_base < self.size {
-            let idx = (page_base >> 12) as usize;
-            // SAFETY: `page_base < self.size` implies `idx < self.perm_table.len()`.
+        if let Some(off) = self.translate_addr(page_base) {
+            let idx = (off >> 12) as usize;
+            // SAFETY: `off < self.size` implies `idx < self.perm_table.len()`.
             unsafe { self.perm_table.get_unchecked(idx).load(Ordering::Acquire) }
         } else {
             0
@@ -416,9 +491,9 @@ impl FlatArena {
     /// protection already covers `fast_perm` (e.g. clearing one-shot `PAGE_GUARD` on read).
     #[inline]
     pub fn set_fast_perm_byte(&self, page_base: u64, fast_perm: u8) {
-        if page_base < self.size {
-            let idx = (page_base >> 12) as usize;
-            // SAFETY: `page_base < self.size` implies `idx < self.perm_table.len()`.
+        if let Some(off) = self.translate_addr(page_base) {
+            let idx = (off >> 12) as usize;
+            // SAFETY: `off < self.size` implies `idx < self.perm_table.len()`.
             unsafe {
                 self.perm_table
                     .get_unchecked(idx)
@@ -434,16 +509,8 @@ impl FlatArena {
                 "flat arena {op}: unaligned range addr={addr:#x} len={len:#x}"
             ));
         }
-        let end = addr
-            .checked_add(len)
-            .ok_or_else(|| format!("flat arena {op}: overflow addr={addr:#x} len={len:#x}"))?;
-        if end > self.size {
-            return Err(format!(
-                "flat arena {op}: range [{addr:#x}, {end:#x}) exceeds arena size {:#x}",
-                self.size
-            ));
-        }
-        Ok(((addr >> 12) as usize, (end >> 12) as usize))
+        let (off, end_off) = self.translate_range(addr, len, op)?;
+        Ok(((off >> 12) as usize, (end_off >> 12) as usize))
     }
 
     #[cfg(unix)]
@@ -819,7 +886,7 @@ impl FlatArena {
             if (meta.page_state[g] & FLAT_STATE_MAPPED) == 0 {
                 return Err(format!(
                     "flat arena protect_pages: unmapped page {:#x}",
-                    (g as u64) << 12
+                    self.guest_base + ((g as u64) << 12)
                 ));
             }
         }
@@ -886,32 +953,24 @@ impl FlatArena {
         if len == 0 {
             return Ok(());
         }
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| format!("flat arena read overflow at {addr:#x}"))?;
-        if end > self.size {
-            return Err(format!(
-                "flat arena read [{addr:#x}, {end:#x}) out of bounds ({:#x})",
-                self.size
-            ));
-        }
-        let first_page = (addr >> 12) as usize;
-        let last_page = ((end - 1) >> 12) as usize;
+        let (off, end_off) = self.translate_range(addr, len as u64, "read")?;
+        let first_page = (off >> 12) as usize;
+        let last_page = ((end_off - 1) >> 12) as usize;
         for p in first_page..=last_page {
-            // SAFETY: `end <= self.size` guarantees `p < self.perm_table.len()`.
+            // SAFETY: `end_off <= self.size` guarantees `p < self.perm_table.len()`.
             let perm = unsafe { self.perm_table.get_unchecked(p).load(Ordering::Acquire) };
             if (perm & PROT_R) == 0 {
                 let fault_addr = if p == first_page {
                     addr
                 } else {
-                    (p as u64) << 12
+                    self.guest_base + ((p as u64) << 12)
                 };
                 return Err(format!("flat arena read fault at {fault_addr:#x}"));
             }
         }
         // SAFETY: Every touched page has `PROT_R` (host `PROT_READ`+) inside `[0, self.size)`.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.base.add(addr as usize), out.as_mut_ptr(), len);
+            std::ptr::copy_nonoverlapping(self.base.add(off as usize), out.as_mut_ptr(), len);
         }
         Ok(())
     }
@@ -923,32 +982,24 @@ impl FlatArena {
         if len == 0 {
             return Ok(());
         }
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| format!("flat arena write overflow at {addr:#x}"))?;
-        if end > self.size {
-            return Err(format!(
-                "flat arena write [{addr:#x}, {end:#x}) out of bounds ({:#x})",
-                self.size
-            ));
-        }
-        let first_page = (addr >> 12) as usize;
-        let last_page = ((end - 1) >> 12) as usize;
+        let (off, end_off) = self.translate_range(addr, len as u64, "write")?;
+        let first_page = (off >> 12) as usize;
+        let last_page = ((end_off - 1) >> 12) as usize;
         for p in first_page..=last_page {
-            // SAFETY: `end <= self.size` guarantees `p < self.perm_table.len()`.
+            // SAFETY: `end_off <= self.size` guarantees `p < self.perm_table.len()`.
             let perm = unsafe { self.perm_table.get_unchecked(p).load(Ordering::Acquire) };
             if (perm & PROT_W) == 0 {
                 let fault_addr = if p == first_page {
                     addr
                 } else {
-                    (p as u64) << 12
+                    self.guest_base + ((p as u64) << 12)
                 };
                 return Err(format!("flat arena write fault at {fault_addr:#x}"));
             }
         }
         // SAFETY: Every touched page has `PROT_W` (host `PROT_READ|PROT_WRITE`) inside `[0, self.size)`.
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(addr as usize), len);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(off as usize), len);
         }
         Ok(())
     }
@@ -961,30 +1012,22 @@ impl FlatArena {
         if len == 0 {
             return Ok(());
         }
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| format!("flat arena read_force overflow at {addr:#x}"))?;
-        if end > self.size {
-            return Err(format!(
-                "flat arena read_force [{addr:#x}, {end:#x}) out of bounds ({:#x})",
-                self.size
-            ));
-        }
-        let start_page = (page_align_down(addr) >> 12) as usize;
-        let end_page = (page_align_up(end)? >> 12) as usize;
+        let (off, end_off) = self.translate_range(addr, len as u64, "read_force")?;
+        let start_page = (page_align_down(off) >> 12) as usize;
+        let end_page = (page_align_up(end_off)? >> 12) as usize;
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         for g in start_page..end_page {
             if (meta.page_state[g] & FLAT_STATE_MAPPED) == 0 {
                 return Err(format!(
                     "flat arena read_force: unmapped page {:#x}",
-                    (g as u64) << 12
+                    self.guest_base + ((g as u64) << 12)
                 ));
             }
         }
         self.upgrade_host_prot_locked(&meta, start_page, end_page, PROT_R)?;
-        // SAFETY: `[addr, end)` is mapped inside flat arena and host-readable under `meta` lock.
+        // SAFETY: `[off, end_off)` is mapped inside flat arena and host-readable under `meta` lock.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.base.add(addr as usize), out.as_mut_ptr(), len);
+            std::ptr::copy_nonoverlapping(self.base.add(off as usize), out.as_mut_ptr(), len);
         }
         self.sync_host_prot_exact_locked(&meta, start_page, end_page)?;
         Ok(())
@@ -998,30 +1041,22 @@ impl FlatArena {
         if len == 0 {
             return Ok(());
         }
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| format!("flat arena write_force overflow at {addr:#x}"))?;
-        if end > self.size {
-            return Err(format!(
-                "flat arena write_force [{addr:#x}, {end:#x}) out of bounds ({:#x})",
-                self.size
-            ));
-        }
-        let start_page = (page_align_down(addr) >> 12) as usize;
-        let end_page = (page_align_up(end)? >> 12) as usize;
+        let (off, end_off) = self.translate_range(addr, len as u64, "write_force")?;
+        let start_page = (page_align_down(off) >> 12) as usize;
+        let end_page = (page_align_up(end_off)? >> 12) as usize;
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         for g in start_page..end_page {
             if (meta.page_state[g] & FLAT_STATE_MAPPED) == 0 {
                 return Err(format!(
                     "flat arena write_force: unmapped page {:#x}",
-                    (g as u64) << 12
+                    self.guest_base + ((g as u64) << 12)
                 ));
             }
         }
         self.upgrade_host_prot_locked(&meta, start_page, end_page, PROT_R | PROT_W)?;
-        // SAFETY: `[addr, end)` is mapped inside flat arena and temporarily host-RW under `meta` lock.
+        // SAFETY: `[off, end_off)` is mapped inside flat arena and temporarily host-RW under `meta` lock.
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(addr as usize), len);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(off as usize), len);
         }
         self.sync_host_prot_exact_locked(&meta, start_page, end_page)?;
         Ok(())
@@ -1324,10 +1359,13 @@ impl PageCell {
 
     #[inline]
     fn from_flat(arena: Arc<FlatArena>, page_base: u64) -> Self {
-        debug_assert!(page_base < arena.size && (page_base & PAGE_MASK) == 0);
-        let page_idx = (page_base >> 12) as usize;
-        // SAFETY: `page_base < arena.size` guarantees both `base + page_base` and `perm_table[page_idx]` are in bounds.
-        let ptr = unsafe { arena.base.add(page_base as usize) };
+        let off = page_base
+            .checked_sub(arena.guest_base)
+            .expect("page_base >= arena.guest_base");
+        debug_assert!(off < arena.size && (off & PAGE_MASK) == 0);
+        let page_idx = (off >> 12) as usize;
+        // SAFETY: `off < arena.size` guarantees both `base + off` and `perm_table[page_idx]` are in bounds.
+        let ptr = unsafe { arena.base.add(off as usize) };
         let flat_perm_ptr = &arena.perm_table[page_idx] as *const AtomicU8;
         Self {
             ptr,
@@ -4555,5 +4593,87 @@ mod tests {
             assert_eq!(mem.read_u64(m).unwrap(), i);
             assert_eq!(mem.read_u64(h).unwrap(), i ^ 0x55AA);
         }
+    }
+
+    #[test]
+    fn flat_arena_with_nonzero_guest_base_and_16k_siblings() {
+        // Validation guards: misaligned or overflowing guest_base must fail cleanly.
+        assert!(FlatArena::with_guest_base(0x1_0000_0001).is_err());
+        assert!(FlatArena::with_guest_base(0x1_0000_0800).is_err());
+        assert!(FlatArena::with_guest_base(u64::MAX - PAGE_SIZE + 1).is_err());
+
+        let gbase = 0x1_0000_0000u64;
+        let arena = FlatArena::with_guest_base(gbase).unwrap();
+        assert_eq!(arena.guest_base(), gbase);
+        assert_eq!(arena.size(), FLAT_ARENA_SIZE);
+        assert_eq!(arena.guest_end(), gbase + FLAT_ARENA_SIZE);
+
+        // Addresses below guest_base or >= guest_end must return None / 0 / Err.
+        assert!(!arena.contains_addr(0));
+        assert!(!arena.contains_addr(gbase - PAGE_SIZE));
+        assert!(arena.contains_addr(gbase));
+        assert!(arena.contains_addr(gbase + FLAT_ARENA_SIZE - 1));
+        assert!(!arena.contains_addr(gbase + FLAT_ARENA_SIZE));
+        assert!(arena.page_ptr(0).is_none());
+        assert!(arena.page_ptr(gbase - PAGE_SIZE).is_none());
+        assert!(arena.page_ptr(gbase + FLAT_ARENA_SIZE).is_none());
+        assert!(arena.page_ptr(gbase + 16).is_none()); // unaligned
+        assert_eq!(arena.perm_byte(gbase - PAGE_SIZE), 0);
+        assert_eq!(arena.perm_byte(gbase + FLAT_ARENA_SIZE), 0);
+        assert!(arena.commit_pages(gbase - PAGE_SIZE, PAGE_SIZE, PROT_R | PROT_W).is_err());
+        assert!(arena.commit_pages(gbase + FLAT_ARENA_SIZE, PAGE_SIZE, PROT_R | PROT_W).is_err());
+
+        // 4 x 4 KiB pages sharing a single 16 KiB Apple Silicon host page inside high VA window.
+        let p0 = gbase + 0x4000_0000;
+        let p1 = p0 + PAGE_SIZE;
+        let p2 = p0 + 2 * PAGE_SIZE;
+        let p3 = p0 + 3 * PAGE_SIZE;
+        arena.commit_pages(p0, 4 * PAGE_SIZE, PROT_R | PROT_W).unwrap();
+        assert!(arena.page_ptr(p0).is_some());
+        for (i, p) in [p0, p1, p2, p3].into_iter().enumerate() {
+            assert_eq!(arena.perm_byte(p), PROT_R | PROT_W);
+            let val = (0xCAFE_0000_0000_0000u64 | (i as u64)).to_le_bytes();
+            arena.write_bytes(p + 16, &val).unwrap();
+        }
+
+        // Independent per-4 KiB protection inside the same 16 KiB host page:
+        // p0=RW, p1=RO, p2=NONE, p3=RW.
+        arena.protect_pages(p1, PAGE_SIZE, PROT_R).unwrap();
+        arena.protect_pages(p2, PAGE_SIZE, PROT_NONE).unwrap();
+        assert_eq!(arena.perm_byte(p0), PROT_R | PROT_W);
+        assert_eq!(arena.perm_byte(p1), PROT_R);
+        assert_eq!(arena.perm_byte(p2), 0);
+        assert_eq!(arena.perm_byte(p3), PROT_R | PROT_W);
+        assert!(arena.write_bytes(p1 + 16, &[1, 2, 3, 4]).is_err());
+        let mut buf = [0u8; 8];
+        assert!(arena.read_bytes(p2 + 16, &mut buf).is_err());
+        // Force-read & force-write across NOACCESS/RO pages preserve exact host prot afterwards.
+        arena.read_bytes_force(p2 + 16, &mut buf).unwrap();
+        assert_eq!(u64::from_le_bytes(buf), 0xCAFE_0000_0000_0002);
+        arena.write_bytes_force(p1 + 32, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        assert!(arena.write_bytes(p1 + 32, &[0]).is_err());
+        let mut w4 = [0u8; 4];
+        arena.read_bytes(p1 + 32, &mut w4).unwrap();
+        assert_eq!(w4, [0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // Decommit p3 while siblings p0..p2 stay mapped -> p3 zeros cleanly, siblings survive.
+        arena.decommit_pages(p3, PAGE_SIZE).unwrap();
+        assert_eq!(arena.perm_byte(p3), 0);
+        arena.read_bytes(p0 + 16, &mut buf).unwrap();
+        assert_eq!(u64::from_le_bytes(buf), 0xCAFE_0000_0000_0000);
+        arena.read_bytes_force(p2 + 16, &mut buf).unwrap();
+        assert_eq!(u64::from_le_bytes(buf), 0xCAFE_0000_0000_0002);
+        arena.commit_pages(p3, PAGE_SIZE, PROT_R | PROT_W).unwrap();
+        arena.read_bytes(p3 + 16, &mut buf).unwrap();
+        assert_eq!(u64::from_le_bytes(buf), 0);
+
+        // `set_fast_perm_byte` updates fast-path perm only when inside [guest_base, guest_end).
+        arena.set_fast_perm_byte(p0, PROT_R);
+        assert_eq!(arena.perm_byte(p0), PROT_R);
+        assert!(arena.write_bytes(p0 + 16, &[1]).is_err());
+        arena.set_fast_perm_byte(p0, PROT_R | PROT_W);
+        assert_eq!(arena.perm_byte(p0), PROT_R | PROT_W);
+        arena.set_fast_perm_byte(gbase - PAGE_SIZE, PROT_R); // out-of-bounds no-op
+        assert_eq!(arena.perm_byte(gbase - PAGE_SIZE), 0);
     }
 }

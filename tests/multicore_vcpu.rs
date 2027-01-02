@@ -2063,14 +2063,14 @@ mod win64_x64_multicore {
     use std::time::{Duration, Instant};
 
     use wire::ir::jit_arm64::SharedJitCache;
-    use wire::x64::memory::{EXECUTE, READ, WRITE};
+    use wire::x64::memory::{EXECUTE, READ, WRITE, X64_FLAT_GUEST_BASE};
     use wire::x64::process::{Outcome, Process64};
 
     const PE_BASE: u64 = 0x140000000;
-    const CODE: u64 = 0x2000_0000; // Inside FlatArena (< FLAT_ARENA_SIZE)
+    const CODE: u64 = X64_FLAT_GUEST_BASE + 0x2000_0000; // Inside Win64 high-base FlatArena
     const WORKER_A: u64 = CODE + 0x1000;
     const WORKER_B: u64 = CODE + 0x2000;
-    const DATA: u64 = 0x2100_0000; // Inside FlatArena (< FLAT_ARENA_SIZE)
+    const DATA: u64 = X64_FLAT_GUEST_BASE + 0x2100_0000; // Inside Win64 high-base FlatArena
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

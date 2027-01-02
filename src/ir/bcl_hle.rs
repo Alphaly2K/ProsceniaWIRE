@@ -2,9 +2,9 @@
 //!
 //! 100% pure Rust, iOS No-JIT safe (zero runtime code generation), zero game- or
 //! engine-specific logic. Accelerates hot pure-leaf `System.String` /
-//! `System.Globalization.CompareInfo` / `Mono.Globalization.Unicode.SimpleCollator`
-//! methods on AArch64 and Win64 x86-64 IL2CPP/CLR guests under strict **fail-closed**
-//! semantics:
+//! `System.Globalization.CompareInfo` / `Mono.Globalization.Unicode.SimpleCollator` /
+//! `System.SpanHelpers` methods on AArch64 and Win64 x86-64 IL2CPP/CLR guests under
+//! strict **fail-closed** semantics:
 //!
 //! - Never mutates any guest register or guest memory until ALL validation passes.
 //! - Any null pointer, negative/out-of-bounds index or count, unsupported
@@ -59,6 +59,15 @@ pub const WIRE_HLE_COMPARE_INFO_INDEX_OF_5: u32 = 7;
 /// `int Mono.Globalization.Unicode.SimpleCollator::IndexOf(string s, string target, int start, int length, CompareOptions opt)`
 /// Instance method: `x0=this, x1=s, x2=target, w3=start, w4=length, w5=opt[, x6=MethodInfo*] -> w0 (i32)`.
 pub const WIRE_HLE_SIMPLE_COLLATOR_INDEX_OF_5: u32 = 8;
+/// `bool System.SpanHelpers::SequenceEqual(ref byte first, ref byte second, nuint length)`
+/// Static method: `x0/rcx=first, x1/rdx=second, x2/r8=length(u64)[, x3/r9=MethodInfo*] -> w0/eax (0 or 1)`.
+pub const WIRE_HLE_SPAN_SEQUENCE_EQUAL: u32 = 9;
+/// `int System.SpanHelpers::IndexOf(ref byte searchSpace, byte value, int length)`
+/// Static method: `x0/rcx=searchSpace, w1/dl=value(u8), w2/r8d=length(i32)[, x3/r9=MethodInfo*] -> w0/eax (i32)`.
+pub const WIRE_HLE_SPAN_INDEX_OF_BYTE: u32 = 10;
+/// `int System.SpanHelpers::IndexOf(ref byte searchSpace, byte value, nuint length)`
+/// Static method: `x0/rcx=searchSpace, w1/dl=value(u8), x2/r8=length(u64)[, x3/r9=MethodInfo*] -> w0/eax (i32)`.
+pub const WIRE_HLE_SPAN_INDEX_OF_BYTE_NUINT: u32 = 11;
 
 // .NET `System.StringComparison` enum values.
 const SC_CURRENT_CULTURE: i32 = 0;
@@ -95,6 +104,9 @@ pub enum BclHleKind {
     StrCompareOrdinal = 6,
     CompareInfoIndexOf5 = 7,
     SimpleCollatorIndexOf5 = 8,
+    SpanSequenceEqual = 9,
+    SpanIndexOfByte = 10,
+    SpanIndexOfByteNuint = 11,
 }
 
 impl BclHleKind {
@@ -109,6 +121,9 @@ impl BclHleKind {
             WIRE_HLE_STR_COMPARE_ORDINAL => Some(Self::StrCompareOrdinal),
             WIRE_HLE_COMPARE_INFO_INDEX_OF_5 => Some(Self::CompareInfoIndexOf5),
             WIRE_HLE_SIMPLE_COLLATOR_INDEX_OF_5 => Some(Self::SimpleCollatorIndexOf5),
+            WIRE_HLE_SPAN_SEQUENCE_EQUAL => Some(Self::SpanSequenceEqual),
+            WIRE_HLE_SPAN_INDEX_OF_BYTE => Some(Self::SpanIndexOfByte),
+            WIRE_HLE_SPAN_INDEX_OF_BYTE_NUINT => Some(Self::SpanIndexOfByteNuint),
             _ => None,
         }
     }
@@ -205,7 +220,7 @@ impl BclHleEntry {
 
     /// Pack into a single `u64` for lock-free embedding in `PackedOp::imm` and JIT trampolines.
     /// Bit layout:
-    /// - `[0..6)`   : `kind` (`u6`, `1..=8`)
+    /// - `[0..6)`   : `kind` (`u6`, `1..=11`)
     /// - `[6..8)`   : `abi` (`u2`, `0 = Arm64`, `1 = Win64X64`)
     /// - `[8..24)`  : `string_len_off` (`u16`)
     /// - `[24..40)` : `string_chars_off` (`u16`)
@@ -289,13 +304,15 @@ pub enum HleResult {
     FallbackToGuest,
 }
 
-/// Safe, lock-free view over a guest `FlatArena` with optional sparse memory fallback
-/// for fail-closed guest reads (handles Win64 high heap/stack strings `>= FLAT_ARENA_SIZE`).
+/// Safe, lock-free view over a guest `FlatArena` with optional non-zero `guest_base`
+/// (e.g. Win64X64 `[0x1_0000_0000, 0x2_0000_0000)`) and optional sparse memory fallback
+/// for fail-closed guest reads (e.g. Win64 high heap/stack outside the flat window).
 #[derive(Copy, Clone)]
 pub struct FlatMemView {
     mem_base: *const u8,
     perm_base: *const u8,
     arena_size: u64,
+    guest_base: u64,
     sparse_read: Option<(SparseReadFn, *const c_void)>,
 }
 
@@ -346,6 +363,7 @@ impl FlatMemView {
             mem_base: mem_base as *const u8,
             perm_base,
             arena_size,
+            guest_base: 0,
             sparse_read: None,
         }
     }
@@ -356,6 +374,7 @@ impl FlatMemView {
             mem_base,
             perm_base,
             arena_size,
+            guest_base: 0,
             sparse_read: None,
         }
     }
@@ -371,8 +390,32 @@ impl FlatMemView {
             mem_base,
             perm_base,
             arena_size,
+            guest_base: 0,
             sparse_read,
         }
+    }
+
+    #[inline(always)]
+    pub const fn from_raw_with_base_and_sparse(
+        mem_base: *const u8,
+        perm_base: *const u8,
+        arena_size: u64,
+        guest_base: u64,
+        sparse_read: Option<(SparseReadFn, *const c_void)>,
+    ) -> Self {
+        Self {
+            mem_base,
+            perm_base,
+            arena_size,
+            guest_base,
+            sparse_read,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_guest_base(mut self, guest_base: u64) -> Self {
+        self.guest_base = guest_base;
+        self
     }
 
     #[inline(always)]
@@ -385,21 +428,31 @@ impl FlatMemView {
         self
     }
 
+    /// Translate guest `ea` into a validated flat-arena byte offset (`ea - guest_base`)
+    /// after verifying every spanned 4 KiB page has READ permission. Returns `None` on
+    /// misaligned `guest_base`, out-of-window address, overflow, or non-readable page.
     #[inline(always)]
-    fn is_range_readable(&self, ea: u64, byte_len: usize) -> bool {
+    fn checked_readable_offset(&self, ea: u64, byte_len: usize) -> Option<usize> {
+        if self.mem_base.is_null()
+            || self.perm_base.is_null()
+            || self.arena_size == 0
+            || (self.guest_base & 0xFFF) != 0
+        {
+            return None;
+        }
+        let off = ea.checked_sub(self.guest_base)?;
         if byte_len == 0 {
-            return true;
+            return if off <= self.arena_size {
+                Some(off as usize)
+            } else {
+                None
+            };
         }
-        if self.mem_base.is_null() || self.perm_base.is_null() || self.arena_size == 0 {
-            return false;
-        }
-        let Some(end) = ea.checked_add(byte_len as u64) else {
-            return false;
-        };
+        let end = off.checked_add(byte_len as u64)?;
         if end > self.arena_size {
-            return false;
+            return None;
         }
-        let first_page = (ea >> 12) as usize;
+        let first_page = (off >> 12) as usize;
         let last_page = ((end - 1) >> 12) as usize;
         for page in first_page..=last_page {
             // SAFETY: `end <= self.arena_size`, so `page < (arena_size >> 12)`.
@@ -408,18 +461,18 @@ impl FlatMemView {
                 (*(self.perm_base.add(page) as *const AtomicU8)).load(Ordering::Relaxed)
             };
             if (perm & 1) == 0 {
-                return false;
+                return None;
             }
         }
-        true
+        Some(off as usize)
     }
 
     #[inline(always)]
     fn read_u64(&self, ea: u64) -> Option<u64> {
-        if self.is_range_readable(ea, 8) {
-            // SAFETY: `[ea, ea + 8)` is within `arena_size` and every spanned page has READ permission.
+        if let Some(off) = self.checked_readable_offset(ea, 8) {
+            // SAFETY: `[off, off + 8)` is within `arena_size` and every spanned page has READ permission.
             return Some(u64::from_le(unsafe {
-                std::ptr::read_unaligned(self.mem_base.add(ea as usize) as *const u64)
+                std::ptr::read_unaligned(self.mem_base.add(off) as *const u64)
             }));
         }
         if let Some((cb, ctx)) = self.sparse_read {
@@ -433,10 +486,10 @@ impl FlatMemView {
 
     #[inline(always)]
     fn read_i32(&self, ea: u64) -> Option<i32> {
-        if self.is_range_readable(ea, 4) {
-            // SAFETY: `[ea, ea + 4)` is within `arena_size` and every spanned page has READ permission.
+        if let Some(off) = self.checked_readable_offset(ea, 4) {
+            // SAFETY: `[off, off + 4)` is within `arena_size` and every spanned page has READ permission.
             return Some(i32::from_le(unsafe {
-                std::ptr::read_unaligned(self.mem_base.add(ea as usize) as *const i32)
+                std::ptr::read_unaligned(self.mem_base.add(off) as *const i32)
             }));
         }
         if let Some((cb, ctx)) = self.sparse_read {
@@ -450,10 +503,10 @@ impl FlatMemView {
 
     #[inline(always)]
     fn read_u16(&self, ea: u64) -> Option<u16> {
-        if self.is_range_readable(ea, 2) {
-            // SAFETY: `[ea, ea + 2)` is within `arena_size` and every spanned page has READ permission.
+        if let Some(off) = self.checked_readable_offset(ea, 2) {
+            // SAFETY: `[off, off + 2)` is within `arena_size` and every spanned page has READ permission.
             return Some(u16::from_le(unsafe {
-                std::ptr::read_unaligned(self.mem_base.add(ea as usize) as *const u16)
+                std::ptr::read_unaligned(self.mem_base.add(off) as *const u16)
             }));
         }
         if let Some((cb, ctx)) = self.sparse_read {
@@ -470,10 +523,10 @@ impl FlatMemView {
         if byte_len == 0 {
             return Some(GuestBytes::Borrowed(&[]));
         }
-        if self.is_range_readable(ea, byte_len) {
-            // SAFETY: `[ea, ea + byte_len)` is within `arena_size` and every spanned page has READ permission.
+        if let Some(off) = self.checked_readable_offset(ea, byte_len) {
+            // SAFETY: `[off, off + byte_len)` is within `arena_size` and every spanned page has READ permission.
             return Some(GuestBytes::Borrowed(unsafe {
-                std::slice::from_raw_parts(self.mem_base.add(ea as usize), byte_len)
+                std::slice::from_raw_parts(self.mem_base.add(off), byte_len)
             }));
         }
         self.read_bytes_sparse(ea, byte_len)
@@ -575,6 +628,15 @@ impl<'a> Utf16Slice<'a> {
     }
 
     #[inline]
+    fn all_printable_ascii(self) -> bool {
+        match self {
+            #[cfg(target_endian = "little")]
+            Self::Aligned(s) => s.iter().all(|&c| is_printable_ascii(c)),
+            Self::Bytes(b) => (0..(b.len() >> 1)).all(|i| is_printable_ascii(self.get(i))),
+        }
+    }
+
+    #[inline]
     fn find_char(self, ch: u16) -> Option<usize> {
         match self {
             #[cfg(target_endian = "little")]
@@ -584,11 +646,20 @@ impl<'a> Utf16Slice<'a> {
     }
 }
 
+/// Pure printable ASCII `[0x20, 0x7E]` (including `'-'` `0x2D` and `'\''` `0x27`).
+/// Under `CompareOptions.None` / `CompareOptions.IgnoreCase` (without `IgnoreSymbols`),
+/// every code unit in `[0x20, 0x7E]` carries non-ignorable collation weight, and `'-'` /
+/// `'\''` never equate to any other printable ASCII character.
+#[inline(always)]
+const fn is_printable_ascii(c: u16) -> bool {
+    c >= 0x20 && c <= 0x7E
+}
+
 /// Pure printable ASCII `[0x20, 0x7E]` excluding `'-'` (0x2D) and `'\''` (0x27),
-/// which are variable-weighted UCA collation ignorables in `.NET` culture-aware matching.
+/// which are variable-weighted UCA collation characters in `.NET` culture-aware matching.
 #[inline(always)]
 const fn is_culture_safe_ascii(c: u16) -> bool {
-    c >= 0x20 && c <= 0x7E && c != b'-' as u16 && c != b'\'' as u16
+    is_printable_ascii(c) && c != b'-' as u16 && c != b'\'' as u16
 }
 
 /// Fold ASCII uppercase `'A'..='Z'` to lowercase `'a'..='z'`.
@@ -724,6 +795,47 @@ fn find_subslice_ascii_icase(hay: Utf16Slice<'_>, needle: Utf16Slice<'_>) -> Opt
     None
 }
 
+#[inline]
+fn starts_with_exact(hay: Utf16Slice<'_>, needle: Utf16Slice<'_>) -> bool {
+    let nlen = needle.len();
+    if nlen > hay.len() {
+        return false;
+    }
+    #[cfg(target_endian = "little")]
+    if let (Utf16Slice::Aligned(h), Utf16Slice::Aligned(n)) = (hay, needle) {
+        return &h[..nlen] == n;
+    }
+    for i in 0..nlen {
+        if hay.get(i) != needle.get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn starts_with_ascii_icase(hay: Utf16Slice<'_>, needle: Utf16Slice<'_>) -> bool {
+    let nlen = needle.len();
+    if nlen > hay.len() {
+        return false;
+    }
+    #[cfg(target_endian = "little")]
+    if let (Utf16Slice::Aligned(h), Utf16Slice::Aligned(n)) = (hay, needle) {
+        for i in 0..nlen {
+            if fold_ascii_lower(h[i]) != fold_ascii_lower(n[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for i in 0..nlen {
+        if fold_ascii_lower(hay.get(i)) != fold_ascii_lower(needle.get(i)) {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline(always)]
 fn read_string_len(mem: &FlatMemView, layout: BclLayout, str_ptr: u64) -> Option<i32> {
     if str_ptr == 0 {
@@ -815,7 +927,7 @@ fn eval_string_index_of(
             })
         }
         CmpMode::CultureSensitive | CmpMode::CultureIgnoreCase => {
-            // MUST validate culture-safe ASCII BEFORE checking `val_u > count_u`, because
+            // MUST validate ASCII character classes BEFORE checking `val_u > count_u`, because
             // UCA expansions (e.g. `"ß".IndexOf("ss")`) can match a longer needle in a shorter haystack!
             let hay_addr = string_chars_addr(layout, source_ptr, start_u)?;
             let needle_addr = string_chars_addr(layout, value_ptr, 0)?;
@@ -823,21 +935,71 @@ fn eval_string_index_of(
             let needle_buf = mem.read_utf16_bytes(needle_addr, val_u)?;
             let hay = hay_buf.as_utf16(count_u);
             let needle = needle_buf.as_utf16(val_u);
-            if !needle.all_culture_safe_ascii() || !hay.all_culture_safe_ascii() {
+
+            let needle_safe = needle.all_culture_safe_ascii();
+            if !needle_safe && !needle.all_printable_ascii() {
                 return None;
             }
-            if val_u > count_u {
+            let hay_safe = hay.all_culture_safe_ascii();
+            if hay_safe && needle_safe {
+                if val_u > count_u {
+                    return Some(-1);
+                }
+                let found = if mode == CmpMode::CultureIgnoreCase {
+                    find_subslice_ascii_icase(hay, needle)
+                } else {
+                    find_subslice_exact(hay, needle)
+                };
+                return Some(match found {
+                    Some(rel) => start + (rel as i32),
+                    None => -1,
+                });
+            }
+
+            // Printable-ASCII culture-invariant fast paths for `'-'` (0x2D) / `'\''` (0x27)
+            // under `CompareOptions.None` / `CompareOptions.IgnoreCase` (NO `IgnoreSymbols`).
+            // At this point `needle` is guaranteed `all_printable_ascii()`.
+            //
+            // Rule A (Disjoint negative proof): `hay` is pure culture-safe ASCII (contains
+            // neither `'-'` nor `'\''`, nor control/non-ASCII chars), while `!needle_safe`
+            // guarantees `needle` contains `'-'` or `'\''` -> no match is possible.
+            if hay_safe {
                 return Some(-1);
             }
-            let found = if mode == CmpMode::CultureIgnoreCase {
-                find_subslice_ascii_icase(hay, needle)
-            } else {
-                find_subslice_exact(hay, needle)
-            };
-            Some(match found {
-                Some(rel) => start + (rel as i32),
-                None => -1,
-            })
+            if !hay.all_printable_ascii() {
+                return None;
+            }
+
+            // Both `hay` and `needle` are printable ASCII (with `hay` containing `'-'`/`'\''`).
+            // Rule B (Exact prefix match at `rel == 0`): no earlier match is possible.
+            if val_u <= count_u {
+                let prefix_match = if mode == CmpMode::CultureIgnoreCase {
+                    starts_with_ascii_icase(hay, needle)
+                } else {
+                    starts_with_exact(hay, needle)
+                };
+                if prefix_match {
+                    return Some(start);
+                }
+            }
+
+            // Rule C (Single-char needle in printable ASCII): exact / ASCII-icase single-char
+            // scan is 100% culture-exact even when `hay` contains `'-'` or `'\''`.
+            if val_u == 1 {
+                let found = if mode == CmpMode::CultureIgnoreCase {
+                    find_subslice_ascii_icase(hay, needle)
+                } else {
+                    hay.find_char(needle.get(0))
+                };
+                return Some(match found {
+                    Some(rel) => start + (rel as i32),
+                    None => -1,
+                });
+            }
+
+            // Multi-char non-prefix search when `hay` contains `'-'` or `'\''`: fall back to
+            // real guest collation so word-sort / variable-weight semantics stay 100% exact.
+            None
         }
     }
 }
@@ -951,6 +1113,51 @@ fn eval_str_compare_ordinal(
         }
     }
     Some((count_a as i32) - (count_b as i32))
+}
+
+#[inline]
+fn eval_span_sequence_equal(
+    mem: &FlatMemView,
+    first_ptr: u64,
+    second_ptr: u64,
+    length: u64,
+) -> Option<bool> {
+    if length == 0 {
+        return Some(true);
+    }
+    if first_ptr == 0 || second_ptr == 0 {
+        return None;
+    }
+    // Matches .NET `SpanHelpers.SequenceEqual`: `Unsafe.AreSame(ref first, ref second)`
+    // short-circuits to `true` without dereferencing memory.
+    if first_ptr == second_ptr {
+        return Some(true);
+    }
+    let byte_len = usize::try_from(length).ok()?;
+    let bytes_a = mem.read_bytes(first_ptr, byte_len)?;
+    let bytes_b = mem.read_bytes(second_ptr, byte_len)?;
+    Some(bytes_a.as_slice() == bytes_b.as_slice())
+}
+
+#[inline]
+fn eval_span_index_of_byte(
+    mem: &FlatMemView,
+    search_space: u64,
+    value: u8,
+    length: u64,
+) -> Option<i32> {
+    if length == 0 {
+        return Some(-1);
+    }
+    if search_space == 0 || length > (i32::MAX as u64) {
+        return None;
+    }
+    let byte_len = usize::try_from(length).ok()?;
+    let bytes = mem.read_bytes(search_space, byte_len)?;
+    Some(match bytes.as_slice().iter().position(|&b| b == value) {
+        Some(pos) => pos as i32,
+        None => -1,
+    })
 }
 
 #[inline(always)]
@@ -1080,6 +1287,30 @@ pub fn dispatch(
             eval_string_index_of(&mem, layout, source_ptr, value_ptr, start, count, mode, true)
                 .map(|r| r as u32 as u64)
         })(),
+        BclHleKind::SpanSequenceEqual => (|| {
+            let first_ptr = arg(0)?;
+            let second_ptr = arg(1)?;
+            let length = arg(2)?;
+            eval_span_sequence_equal(&mem, first_ptr, second_ptr, length)
+                .map(|eq| if eq { 1 } else { 0 })
+        })(),
+        BclHleKind::SpanIndexOfByte => (|| {
+            let search_space = arg(0)?;
+            let value = arg(1)? as u8;
+            let length = arg(2)? as u32 as i32;
+            if length < 0 {
+                return None;
+            }
+            eval_span_index_of_byte(&mem, search_space, value, length as u64)
+                .map(|r| r as u32 as u64)
+        })(),
+        BclHleKind::SpanIndexOfByteNuint => (|| {
+            let search_space = arg(0)?;
+            let value = arg(1)? as u8;
+            let length = arg(2)?;
+            eval_span_index_of_byte(&mem, search_space, value, length)
+                .map(|r| r as u32 as u64)
+        })(),
     };
 
     if let Some(val) = ret {
@@ -1121,10 +1352,11 @@ pub unsafe extern "C" fn bcl_hle_jit_trampoline(
     };
     let fr = &mut *frame;
     let sparse_read = fr.hle_sparse_read.map(|cb| (cb, fr.hle_sparse_ctx));
-    let view = FlatMemView::from_raw_with_sparse(
+    let view = FlatMemView::from_raw_with_base_and_sparse(
         fr.flat_mem_base as *const u8,
         fr.flat_perm_base,
         fr.flat_arena_size,
+        fr.flat_guest_base,
         sparse_read,
     );
     let stats = if stats_ptr.is_null() {
@@ -1202,7 +1434,7 @@ mod tests {
     #[test]
     fn pack_unpack_roundtrip_all_kinds() {
         let layout = BclLayout::from_raw(16, 20, 24, 32, 0).unwrap();
-        for raw in 1..=8 {
+        for raw in 1..=11 {
             let kind = BclHleKind::from_u32(raw).unwrap();
             let entry = BclHleEntry::new(kind, layout);
             assert_eq!(entry.abi, BclAbi::Arm64);
@@ -1217,7 +1449,7 @@ mod tests {
         let bad_abi_bits = BclHleEntry::new(BclHleKind::StrGetChars, layout).pack() | (2 << 6);
         assert!(BclHleEntry::unpack(bad_abi_bits).is_none());
         assert!(BclHleKind::from_u32(WIRE_HLE_NONE).is_none());
-        assert!(BclHleKind::from_u32(9).is_none());
+        assert!(BclHleKind::from_u32(12).is_none());
         assert!(BclLayout::from_raw(16, 20, 24, 32, 1).is_none());
         assert!(BclLayout::from_raw(5000, 20, 0, 0, 0).is_none());
     }
@@ -2180,5 +2412,538 @@ mod tests {
 
         assert_eq!(stats.hits(), 2);
         assert_eq!(stats.fallbacks(), 1);
+    }
+
+    #[test]
+    fn culture_hyphen_apostrophe_rules_a_b_c() {
+        let mem = GuestMemory::new();
+        let stats = BclHleStats::new();
+
+        let hay_d = alloc_utf16_str(&mem, "d");
+        let hay_da = alloc_utf16_str(&mem, "da");
+        let hay_hello = alloc_utf16_str(&mem, "Hello");
+        let empty = alloc_utf16_str(&mem, "");
+        let needle_dash = alloc_utf16_str(&mem, "-");
+        let needle_dash_eq = alloc_utf16_str(&mem, "-=");
+        let needle_apos = alloc_utf16_str(&mem, "'");
+        let needle_apos_s = alloc_utf16_str(&mem, "'s");
+        let needle_ctrl_dash = alloc_utf16_str(&mem, "\t-");
+        let needle_nul_dash = alloc_il2cpp_string(&mem, &[b'-' as u16, 0]);
+
+        let hay_dash = alloc_utf16_str(&mem, "-");
+        let hay_dash_eq = alloc_utf16_str(&mem, "-=");
+        let hay_dash_eq_foo = alloc_utf16_str(&mem, "-=foo");
+        let hay_xx_dash_eq = alloc_utf16_str(&mem, "xx-=");
+        let hay_co_op_upper = alloc_utf16_str(&mem, "CO-OP");
+        let needle_co_dash = alloc_utf16_str(&mem, "co-");
+        let hay_abc_dash_def = alloc_utf16_str(&mem, "abc-def");
+        let hay_dont = alloc_utf16_str(&mem, "don't");
+        let hay_co_op = alloc_utf16_str(&mem, "co-op");
+        let needle_upper_o = alloc_utf16_str(&mem, "O");
+        let hay_a_b_c = alloc_utf16_str(&mem, "a-b-c");
+        let hay_a_dash_eq = alloc_utf16_str(&mem, "a-=");
+        let needle_nt = alloc_utf16_str(&mem, "n't");
+        let needle_coop = alloc_utf16_str(&mem, "coop");
+        let needle_op = alloc_utf16_str(&mem, "op");
+        let hay_ctrl = alloc_utf16_str(&mem, "ab\tcd");
+        let hay_eszett = alloc_utf16_str(&mem, "ß");
+        let hay_cjk_dash = alloc_utf16_str(&mem, "你好-世界");
+        let fake_this = mem.alloc(64, 8).unwrap();
+
+        // --- Rule A: disjoint negative proof (culture-safe ASCII hay + printable ASCII '-'/'\'' needle -> -1) ---
+        for sc in [
+            SC_CURRENT_CULTURE,
+            SC_CURRENT_CULTURE_IGNORE_CASE,
+            SC_INVARIANT_CULTURE,
+            SC_INVARIANT_CULTURE_IGNORE_CASE,
+        ] {
+            for &(h, hlen, n) in &[
+                (hay_d, 1u64, needle_dash),
+                (hay_d, 1, needle_dash_eq),
+                (hay_da, 2, needle_dash),
+                (hay_da, 2, needle_dash_eq),
+                (hay_hello, 5, needle_dash),
+                (hay_hello, 5, needle_dash_eq),
+                (hay_hello, 5, needle_apos),
+                (hay_hello, 5, needle_apos_s),
+                (empty, 0, needle_dash),
+                (empty, 0, needle_dash_eq),
+            ] {
+                let (r, g) = call_hle(
+                    &mem,
+                    BclHleKind::StrIndexOfValueSc,
+                    &[h, n, 0, hlen, sc as u64],
+                    &stats,
+                );
+                assert_eq!(r, ARM64_HANDLED);
+                assert_eq!(g[0] as u32 as i32, -1);
+            }
+        }
+        // Rule A also fires on CompareInfoIndexOf5 & SimpleCollatorIndexOf5 under CO_NONE & CO_IGNORE_CASE
+        for kind in [
+            BclHleKind::CompareInfoIndexOf5,
+            BclHleKind::SimpleCollatorIndexOf5,
+        ] {
+            for opt in [CO_NONE, CO_IGNORE_CASE] {
+                let (r, g) = call_hle(
+                    &mem,
+                    kind,
+                    &[fake_this, hay_da, needle_dash_eq, 0, 2, opt as u64],
+                    &stats,
+                );
+                assert_eq!(r, ARM64_HANDLED);
+                assert_eq!(g[0] as u32 as i32, -1);
+            }
+            // CompareOptions.IgnoreSymbols (4) MUST STILL fall back!
+            let (r, _) = call_hle(
+                &mem,
+                kind,
+                &[fake_this, hay_da, needle_dash, 0, 2, 4],
+                &stats,
+            );
+            assert_eq!(r, HleResult::FallbackToGuest);
+        }
+        // Non-printable needle containing control/NUL char + '-' MUST STILL fall back!
+        for n in [needle_ctrl_dash, needle_nul_dash] {
+            let (r, _) = call_hle(
+                &mem,
+                BclHleKind::StrIndexOfValueSc,
+                &[hay_da, n, 0, 2, SC_CURRENT_CULTURE as u64],
+                &stats,
+            );
+            assert_eq!(r, HleResult::FallbackToGuest);
+        }
+
+        // --- Rule B: exact / ASCII-icase prefix match at rel == 0 -> Some(start) ---
+        for &(h, start, count, n, sc, expect) in &[
+            (hay_dash, 0u64, 1u64, needle_dash, SC_CURRENT_CULTURE, 0i32),
+            (hay_dash_eq, 0, 2, needle_dash_eq, SC_CURRENT_CULTURE, 0),
+            (hay_dash_eq, 0, 2, needle_dash, SC_CURRENT_CULTURE, 0),
+            (hay_dash_eq_foo, 0, 5, needle_dash_eq, SC_INVARIANT_CULTURE, 0),
+            (hay_xx_dash_eq, 2, 2, needle_dash_eq, SC_CURRENT_CULTURE, 2),
+            (hay_co_op_upper, 0, 5, needle_co_dash, SC_CURRENT_CULTURE_IGNORE_CASE, 0),
+        ] {
+            let (r, g) = call_hle(
+                &mem,
+                BclHleKind::StrIndexOfValueSc,
+                &[h, n, start, count, sc as u64],
+                &stats,
+            );
+            assert_eq!(r, ARM64_HANDLED);
+            assert_eq!(g[0] as u32 as i32, expect);
+        }
+        // Case-sensitive mismatch at prefix with '-' in hay -> multi-char non-prefix MUST fall back
+        let (r, _) = call_hle(
+            &mem,
+            BclHleKind::StrIndexOfValueSc,
+            &[hay_co_op_upper, needle_co_dash, 0, 5, SC_CURRENT_CULTURE as u64],
+            &stats,
+        );
+        assert_eq!(r, HleResult::FallbackToGuest);
+
+        // --- Rule C: single-char needle in printable ASCII ---
+        for &(h, start, count, n, sc, expect) in &[
+            (hay_abc_dash_def, 0u64, 7u64, needle_dash, SC_CURRENT_CULTURE, 3i32),
+            (hay_dont, 0, 5, needle_apos, SC_CURRENT_CULTURE, 3),
+            (hay_dont, 0, 5, needle_dash, SC_CURRENT_CULTURE, -1),
+            (hay_co_op, 0, 5, needle_upper_o, SC_CURRENT_CULTURE_IGNORE_CASE, 1),
+            (hay_co_op, 0, 5, needle_upper_o, SC_CURRENT_CULTURE, -1),
+            (hay_a_b_c, 2, 3, needle_dash, SC_INVARIANT_CULTURE, 3),
+        ] {
+            let (r, g) = call_hle(
+                &mem,
+                BclHleKind::StrIndexOfValueSc,
+                &[h, n, start, count, sc as u64],
+                &stats,
+            );
+            assert_eq!(r, ARM64_HANDLED);
+            assert_eq!(g[0] as u32 as i32, expect);
+        }
+
+        // --- Safety preservation: multi-char non-prefix with '-'/'\'' in hay, control, non-ASCII STILL fall back ---
+        for &(h, hlen, n) in &[
+            (hay_co_op, 5u64, needle_coop),
+            (hay_co_op, 5, needle_op),
+            (hay_a_dash_eq, 3, needle_dash_eq),
+            (hay_dont, 5, needle_nt),
+            (hay_ctrl, 5, needle_dash),
+            (hay_eszett, 1, needle_dash),
+            (hay_cjk_dash, 5, needle_dash),
+        ] {
+            let (r, _) = call_hle(
+                &mem,
+                BclHleKind::StrIndexOfValueSc,
+                &[h, n, 0, hlen, SC_CURRENT_CULTURE as u64],
+                &stats,
+            );
+            assert_eq!(r, HleResult::FallbackToGuest);
+        }
+
+        // --- Win64X64 ABI verification of Rules A, B, C + fallback ---
+        let stack_base = mem.alloc(0x1000, 16).unwrap();
+        let rsp = stack_base + 0x800;
+        let (r, g) = call_hle_win64(
+            &mem,
+            rsp,
+            BclHleKind::StrIndexOfValueSc,
+            &[hay_da, needle_dash_eq, 0, 2, SC_CURRENT_CULTURE as u64],
+            &stats,
+        );
+        assert_eq!(r, HleResult::Handled { ret_pc: WIN64_RET_PC });
+        assert_eq!(g[0] as u32 as i32, -1);
+
+        let (r, g) = call_hle_win64(
+            &mem,
+            rsp,
+            BclHleKind::StrIndexOfValueSc,
+            &[hay_dash_eq_foo, needle_dash_eq, 0, 5, SC_CURRENT_CULTURE as u64],
+            &stats,
+        );
+        assert_eq!(r, HleResult::Handled { ret_pc: WIN64_RET_PC });
+        assert_eq!(g[0] as u32 as i32, 0);
+
+        let (r, g) = call_hle_win64(
+            &mem,
+            rsp,
+            BclHleKind::StrIndexOfValueSc,
+            &[hay_abc_dash_def, needle_dash, 0, 7, SC_CURRENT_CULTURE as u64],
+            &stats,
+        );
+        assert_eq!(r, HleResult::Handled { ret_pc: WIN64_RET_PC });
+        assert_eq!(g[0] as u32 as i32, 3);
+
+        let (r, _) = call_hle_win64(
+            &mem,
+            rsp,
+            BclHleKind::StrIndexOfValueSc,
+            &[hay_a_dash_eq, needle_dash_eq, 0, 3, SC_CURRENT_CULTURE as u64],
+            &stats,
+        );
+        assert_eq!(r, HleResult::FallbackToGuest);
+    }
+
+    #[test]
+    fn span_helpers_sequence_equal_and_index_of_arm64_and_win64() {
+        use std::collections::BTreeMap;
+
+        let mem = GuestMemory::new();
+        let stats = BclHleStats::new();
+        let stack_base = mem.alloc(0x1000, 16).unwrap();
+        let rsp = stack_base + 0x800;
+
+        // Allocate multi-page buffers (8192 bytes each)
+        let big_len = 8192usize;
+        let pat_a: Vec<u8> = (0..big_len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let mut pat_b = pat_a.clone();
+        let buf_a = mem.alloc(big_len as u64, 16).unwrap();
+        let buf_b = mem.alloc(big_len as u64, 16).unwrap();
+        mem.write_bytes(buf_a, &pat_a).unwrap();
+        mem.write_bytes(buf_b, &pat_b).unwrap();
+
+        // Short search buffer with known byte positions
+        let scan_bytes: [u8; 16] = [
+            0x10, 0x20, 0x30, 0x42, 0x50, 0x60, 0x42, 0x80,
+            0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0xFE,
+        ];
+        let scan_buf = mem.alloc(32, 16).unwrap();
+        mem.write_bytes(scan_buf, &scan_bytes).unwrap();
+
+        // Helper closure to test BOTH Arm64 and Win64X64 identically
+        let check_both_handled = |kind: BclHleKind, args: &[u64], expect_u64: u64| {
+            let (ra, ga) = call_hle(&mem, kind, args, &stats);
+            assert_eq!(ra, ARM64_HANDLED, "Arm64 expected Handled for {kind:?}");
+            assert_eq!(ga[0], expect_u64, "Arm64 mismatch for {kind:?}");
+
+            let (rw, gw) = call_hle_win64(&mem, rsp, kind, args, &stats);
+            assert_eq!(
+                rw,
+                HleResult::Handled { ret_pc: WIN64_RET_PC },
+                "Win64 expected Handled for {kind:?}"
+            );
+            assert_eq!(gw[0], expect_u64, "Win64 mismatch for {kind:?}");
+        };
+        let check_both_fallback = |kind: BclHleKind, args: &[u64]| {
+            let (ra, _) = call_hle(&mem, kind, args, &stats);
+            assert_eq!(ra, HleResult::FallbackToGuest, "Arm64 expected Fallback for {kind:?}");
+
+            let (rw, _) = call_hle_win64(&mem, rsp, kind, args, &stats);
+            assert_eq!(rw, HleResult::FallbackToGuest, "Win64 expected Fallback for {kind:?}");
+        };
+
+        // --- 1. SpanHelpers::SequenceEqual(ref byte, ref byte, nuint) -> bool ---
+        // Empty (including null refs) -> true (1)
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[0, 0, 0], 1);
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, 0, 0], 1);
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[0, buf_b, 0], 1);
+        // Same non-null pointer -> true (1)
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_a, big_len as u64], 1);
+        // Equal distinct buffers (1B, 16B, 8192B multi-page)
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_b, 1], 1);
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_b, 16], 1);
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_b, big_len as u64], 1);
+
+        // Mismatch at last byte
+        pat_b[big_len - 1] ^= 0x01;
+        mem.write_bytes(buf_b + (big_len - 1) as u64, &[pat_b[big_len - 1]]).unwrap();
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_b, big_len as u64], 0);
+        // Still equal on prefix before last byte
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_b, (big_len - 1) as u64], 1);
+        // Mismatch at first byte
+        let orig0 = pat_b[0];
+        mem.write_bytes(buf_b, &[orig0 ^ 0x80]).unwrap();
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_b, 16], 0);
+        mem.write_bytes(buf_b, &[orig0]).unwrap();
+        // Overlapping buffers: [buf_a..+15] vs [buf_a+1..+16] (not equal since stride is 37)
+        check_both_handled(BclHleKind::SpanSequenceEqual, &[buf_a, buf_a + 1, 15], 0);
+
+        // Null ptr with non-zero len, unmapped addr, addr overflow -> FallbackToGuest
+        check_both_fallback(BclHleKind::SpanSequenceEqual, &[0, buf_b, 1]);
+        check_both_fallback(BclHleKind::SpanSequenceEqual, &[buf_a, 0, 1]);
+        check_both_fallback(BclHleKind::SpanSequenceEqual, &[0, 0, 4]);
+        check_both_fallback(BclHleKind::SpanSequenceEqual, &[0xFFFF_FFFF_0000_0000, buf_b, 8]);
+        check_both_fallback(BclHleKind::SpanSequenceEqual, &[buf_a, u64::MAX - 4, 8]);
+
+        // --- 2. SpanHelpers::IndexOf(ref byte, byte, int) & (ref byte, byte, nuint) ---
+        for kind in [BclHleKind::SpanIndexOfByte, BclHleKind::SpanIndexOfByteNuint] {
+            // Empty (including null ref) -> -1
+            check_both_handled(kind, &[0, 0x42, 0], (-1i32) as u32 as u64);
+            check_both_handled(kind, &[scan_buf, 0x10, 0], (-1i32) as u32 as u64);
+            // First byte, duplicate byte (returns first index 3), last byte (15), miss (-1)
+            check_both_handled(kind, &[scan_buf, 0x10, 16], 0);
+            // Upper-56 garbage in `value` register MUST be ignored (low 8 bits = 0x42)
+            check_both_handled(kind, &[scan_buf, 0xDEAD_BEEF_CAFE_0042, 16], 3);
+            check_both_handled(kind, &[scan_buf, 0xFE, 16], 15);
+            check_both_handled(kind, &[scan_buf, 0x77, 16], (-1i32) as u32 as u64);
+            // Bounded length excludes 0xFE at index 15
+            check_both_handled(kind, &[scan_buf, 0xFE, 15], (-1i32) as u32 as u64);
+            // Null ptr with non-zero length -> FallbackToGuest
+            check_both_fallback(kind, &[0, 0x42, 4]);
+            // Unmapped address -> FallbackToGuest
+            check_both_fallback(kind, &[0xFFFF_FFFF_0000_0000, 0x42, 4]);
+        }
+
+        // Int32 length specifics: upper-32 garbage ignored; negative i32 falls back
+        check_both_handled(
+            BclHleKind::SpanIndexOfByte,
+            &[scan_buf, 0xFE, 0xAAAA_0000_0000_0010],
+            15,
+        );
+        check_both_fallback(
+            BclHleKind::SpanIndexOfByte,
+            &[scan_buf, 0x10, (-1i32) as u32 as u64],
+        );
+
+        // Nuint length specifics: > i32::MAX (e.g. 0x1_0000_0010) MUST NOT truncate to 16 -> FallbackToGuest!
+        check_both_fallback(
+            BclHleKind::SpanIndexOfByteNuint,
+            &[scan_buf, 0x10, 0x0000_0001_0000_0010],
+        );
+
+        // --- 3. Multi-page NOACCESS boundary fail-closed ---
+        let mp_base = 0x2300_0000u64;
+        mem.map_region(mp_base, 0x2000, Perm::RW).unwrap();
+        mem.write_bytes(mp_base + 0x0FF8, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]).unwrap();
+        check_both_handled(BclHleKind::SpanIndexOfByte, &[mp_base + 0x0FF8, 12, 12], 11);
+        mem.set_perm(mp_base + 0x1000, 0x1000, Perm::NONE).unwrap();
+        check_both_fallback(BclHleKind::SpanIndexOfByte, &[mp_base + 0x0FF8, 1, 12]);
+        check_both_fallback(BclHleKind::SpanSequenceEqual, &[mp_base + 0x0FF8, scan_buf, 12]);
+
+        // --- 4. Win64 sparse memory fallback (>= FLAT_ARENA_SIZE) ---
+        struct SparseBufs {
+            regions: BTreeMap<u64, Vec<u8>>,
+        }
+        impl SparseBufs {
+            fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+                for (&base, buf) in &self.regions {
+                    if addr >= base && addr + (out.len() as u64) <= base + (buf.len() as u64) {
+                        let off = (addr - base) as usize;
+                        out.copy_from_slice(&buf[off..off + out.len()]);
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+        unsafe extern "C" fn sparse_read_cb(
+            ctx: *const c_void,
+            addr: u64,
+            out: *mut u8,
+            len: usize,
+        ) -> bool {
+            let s = &*(ctx as *const SparseBufs);
+            s.read(addr, std::slice::from_raw_parts_mut(out, len))
+        }
+
+        const HI_STACK: u64 = 0x0000_7FF1_0000_0000;
+        const HI_A: u64 = 0x0000_7FF1_0001_0000;
+        const HI_B: u64 = 0x0000_7FF1_0002_0000;
+        let mut sbufs = SparseBufs {
+            regions: BTreeMap::new(),
+        };
+        let mut stk = vec![0u8; 0x1000];
+        stk[0x800..0x808].copy_from_slice(&WIN64_RET_PC.to_le_bytes());
+        sbufs.regions.insert(HI_STACK, stk);
+        let mut ha = vec![0xAAu8; 512];
+        ha[400] = 0x5C;
+        let hb = ha.clone();
+        sbufs.regions.insert(HI_A, ha);
+        sbufs.regions.insert(HI_B, hb);
+
+        let view = FlatMemView::from_mem(&mem)
+            .with_sparse_read(sparse_read_cb, &sbufs as *const SparseBufs as *const c_void);
+
+        // Sparse > 256B equal (Owned path)
+        let mut gpr = [0x1111_0000u64; 32];
+        gpr[1] = HI_A;
+        gpr[2] = HI_B;
+        gpr[8] = 512;
+        gpr[4] = HI_STACK + 0x800;
+        assert_eq!(
+            dispatch(
+                BclHleEntry::new_with_abi(BclHleKind::SpanSequenceEqual, LAYOUT, BclAbi::Win64X64),
+                &mut gpr,
+                view,
+                Some(&stats),
+            ),
+            HleResult::Handled { ret_pc: WIN64_RET_PC }
+        );
+        assert_eq!(gpr[0], 1);
+
+        // Sparse > 256B IndexOf finds 0x5C at offset 400
+        let mut gpr2 = [0x1111_0000u64; 32];
+        gpr2[1] = HI_A;
+        gpr2[2] = 0x5C;
+        gpr2[8] = 512;
+        gpr2[4] = HI_STACK + 0x800;
+        assert_eq!(
+            dispatch(
+                BclHleEntry::new_with_abi(BclHleKind::SpanIndexOfByte, LAYOUT, BclAbi::Win64X64),
+                &mut gpr2,
+                view,
+                Some(&stats),
+            ),
+            HleResult::Handled { ret_pc: WIN64_RET_PC }
+        );
+        assert_eq!(gpr2[0] as u32 as i32, 400);
+
+        // Sparse > MAX_SPARSE_HLE_BYTES -> fail-closed untouched
+        let mut gpr3 = [0x2222_0000u64; 32];
+        gpr3[1] = HI_A;
+        gpr3[2] = HI_B;
+        gpr3[8] = (MAX_SPARSE_HLE_BYTES + 1) as u64;
+        gpr3[4] = HI_STACK + 0x800;
+        let before3 = gpr3;
+        assert_eq!(
+            dispatch(
+                BclHleEntry::new_with_abi(BclHleKind::SpanSequenceEqual, LAYOUT, BclAbi::Win64X64),
+                &mut gpr3,
+                view,
+                Some(&stats),
+            ),
+            HleResult::FallbackToGuest
+        );
+        assert_eq!(gpr3, before3);
+    }
+
+    #[test]
+    fn flat_mem_view_nonzero_guest_base_win64_hle() {
+        const GUEST_BASE: u64 = 0x0000_0001_0000_0000;
+        let mem = GuestMemory::new();
+        let stats = BclHleStats::new();
+
+        // Allocate backing objects inside the underlying 0-based FlatArena, then access them
+        // exclusively at `GUEST_BASE + raw_addr` with NO sparse callback attached!
+        let stack_off = mem.alloc(0x1000, 16).unwrap();
+        let rsp_hi = GUEST_BASE + stack_off + 0x800;
+        let hay_off = alloc_utf16_str(&mem, "Win64-FlatArena-Base");
+        let needle_off = alloc_utf16_str(&mem, "FlatArena");
+        let buf_a_off = mem.alloc(64, 16).unwrap();
+        let buf_b_off = mem.alloc(64, 16).unwrap();
+        mem.write_bytes(buf_a_off, b"0123456789ABCDEF").unwrap();
+        mem.write_bytes(buf_b_off, b"0123456789ABCDEF").unwrap();
+
+        let view = FlatMemView::from_mem(&mem).with_guest_base(GUEST_BASE);
+
+        // 1. String::IndexOf(value, start, count, sc) hitting FlatArena directly at >= 4 GiB
+        let (r, g) = call_hle_win64_view(
+            view,
+            &mut |ea, val| {
+                mem.write_bytes(ea - GUEST_BASE, &val.to_le_bytes()).unwrap();
+            },
+            BclHleKind::StrIndexOfValueSc,
+            rsp_hi,
+            WIN64_RET_PC,
+            &[
+                GUEST_BASE + hay_off,
+                GUEST_BASE + needle_off,
+                0,
+                20,
+                SC_ORDINAL as u64,
+            ],
+            &stats,
+        );
+        assert_eq!(r, HleResult::Handled { ret_pc: WIN64_RET_PC });
+        assert_eq!(g[0] as u32 as i32, 6);
+
+        // 2. SpanHelpers::SequenceEqual + IndexOf hitting FlatArena directly at >= 4 GiB
+        let (r, g) = call_hle_win64_view(
+            view,
+            &mut |ea, val| {
+                mem.write_bytes(ea - GUEST_BASE, &val.to_le_bytes()).unwrap();
+            },
+            BclHleKind::SpanSequenceEqual,
+            rsp_hi,
+            WIN64_RET_PC,
+            &[GUEST_BASE + buf_a_off, GUEST_BASE + buf_b_off, 16],
+            &stats,
+        );
+        assert_eq!(r, HleResult::Handled { ret_pc: WIN64_RET_PC });
+        assert_eq!(g[0], 1);
+
+        let (r, g) = call_hle_win64_view(
+            view,
+            &mut |ea, val| {
+                mem.write_bytes(ea - GUEST_BASE, &val.to_le_bytes()).unwrap();
+            },
+            BclHleKind::SpanIndexOfByte,
+            rsp_hi,
+            WIN64_RET_PC,
+            &[GUEST_BASE + buf_a_off, b'A' as u64, 16],
+            &stats,
+        );
+        assert_eq!(r, HleResult::Handled { ret_pc: WIN64_RET_PC });
+        assert_eq!(g[0] as u32 as i32, 10);
+
+        // 3. Address < guest_base (e.g. raw `hay_off`) MUST fail closed, NOT read flat offset 0!
+        let (r, _) = call_hle_win64_view(
+            view,
+            &mut |ea, val| {
+                mem.write_bytes(ea - GUEST_BASE, &val.to_le_bytes()).unwrap();
+            },
+            BclHleKind::StrGetChars,
+            rsp_hi,
+            WIN64_RET_PC,
+            &[hay_off, 0],
+            &stats,
+        );
+        assert_eq!(r, HleResult::FallbackToGuest);
+
+        // 4. Misaligned guest_base MUST fail closed!
+        let bad_view = FlatMemView::from_mem(&mem).with_guest_base(GUEST_BASE + 1);
+        let (r, _) = call_hle_win64_view(
+            bad_view,
+            &mut |ea, val| {
+                mem.write_bytes(ea - GUEST_BASE, &val.to_le_bytes()).unwrap();
+            },
+            BclHleKind::StrGetChars,
+            rsp_hi,
+            WIN64_RET_PC,
+            &[GUEST_BASE + hay_off, 0],
+            &stats,
+        );
+        assert_eq!(r, HleResult::FallbackToGuest);
+
+        assert_eq!(stats.hits(), 3);
+        assert_eq!(stats.fallbacks(), 2);
     }
 }

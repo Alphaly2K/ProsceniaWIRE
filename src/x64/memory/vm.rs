@@ -7,7 +7,7 @@ use crate::mem::{MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEM_RESERVE, PAGE_GUARD};
 use std::cell::Cell;
 const GRANULARITY: u64 = 65536;
 const APP_END: u64 = USER_END - GRANULARITY;
-const FLAT_ALLOC_START: u64 = 0x1000_0000;
+const FLAT_ALLOC_OFFSET: u64 = 0x1000_0000;
 const FLAT_ALLOC_MARGIN: u64 = 0x1000_0000;
 impl Memory {
     pub(crate) fn map_file_view(&mut self, address: u64, bytes: &[u8]) -> Result<u64, u32> {
@@ -182,7 +182,13 @@ impl Memory {
         }
         Ok((start, end))
     }
-    fn find_free_in_window(&self, start: u64, end: u64, size: u64, align: u64) -> Option<u64> {
+    pub(crate) fn find_free_in_window(
+        &self,
+        start: u64,
+        end: u64,
+        size: u64,
+        align: u64,
+    ) -> Option<u64> {
         debug_assert!(align.is_power_of_two() && align >= PAGE);
         let mask = align - 1;
         let mut cursor = start.checked_add(mask)? & !mask;
@@ -216,14 +222,38 @@ impl Memory {
     }
     fn find_free(&self, size: u64, top_down: bool) -> Option<u64> {
         if !top_down {
-            let flat_size = self.flat_size();
-            if flat_size > FLAT_ALLOC_START + FLAT_ALLOC_MARGIN {
-                let flat_end = flat_size - FLAT_ALLOC_MARGIN;
-                if let Some(addr) =
-                    self.find_free_in_window(FLAT_ALLOC_START, flat_end, size, GRANULARITY)
-                {
-                    return Some(addr);
+            if let Some((flat_base, flat_end)) = self.flat_bounds() {
+                let flat_size = flat_end - flat_base;
+                // Primary default VirtualAlloc(NULL) / map_file_view(0) window (> u32::MAX):
+                //   Desktop: [0x1_1000_0000, 0x1_8000_0000)
+                //   iOS:     [0x1_5000_0000, 0x1_8000_0000)
+                // Keeps GameAssembly.dll (0x1_8000_0000) and Pages::allocate heap clear.
+                let va_start = flat_base.saturating_add(FLAT_ALLOC_OFFSET);
+                let va_mid = flat_base.saturating_add(flat_size / 2);
+                if va_start < va_mid {
+                    if let Some(addr) =
+                        self.find_free_in_window(va_start, va_mid, size, GRANULARITY)
+                    {
+                        return Some(addr);
+                    }
                 }
+                let va_hi_end = self
+                    .flat_heap_window()
+                    .map(|(heap_start, _)| heap_start)
+                    .unwrap_or(flat_end.saturating_sub(FLAT_ALLOC_MARGIN));
+                if va_mid < va_hi_end {
+                    if let Some(addr) =
+                        self.find_free_in_window(va_mid, va_hi_end, size, GRANULARITY)
+                    {
+                        return Some(addr);
+                    }
+                }
+            }
+            // Prefer > u32::MAX sparse fallback before dipping into low 32-bit addresses.
+            if let Some(addr) =
+                self.find_free_in_window(0x2_0000_0000, APP_END, size, GRANULARITY)
+            {
+                return Some(addr);
             }
             return self.find_free_in_window(GRANULARITY, APP_END, size, GRANULARITY);
         }
@@ -255,36 +285,26 @@ impl Memory {
         if !Self::commit_capacity(self.pages.len(), missing) {
             return Err(8);
         }
-        if let Some(arena) = &self.flat {
-            let flat_end = end.min(arena.size());
-            if start < flat_end && missing != 0 {
-                let fast_perm = Self::flat_perm_for_page(permissions, protection, 0);
-                let host_perm = Self::flat_host_perm_for_page(permissions);
-                let mut committed_runs: Vec<(u64, u64)> = Vec::new();
-                let mut run_start: Option<u64> = None;
-                let mut p = start;
-                while p < flat_end {
-                    if !self.pages.contains_key(&p) {
-                        if run_start.is_none() {
-                            run_start = Some(p);
-                        }
-                    } else if let Some(rs) = run_start.take() {
-                        if arena
-                            .commit_pages_with_host(rs, p - rs, fast_perm, host_perm)
-                            .is_err()
-                        {
-                            for (cs, cl) in committed_runs {
-                                let _ = arena.decommit_pages(cs, cl);
-                            }
-                            return Err(8);
-                        }
-                        committed_runs.push((rs, p - rs));
+        let flat_span = if missing != 0 {
+            self.flat_intersect(start, end)
+        } else {
+            None
+        };
+        if let Some((flat_start, flat_end)) = flat_span {
+            let arena = self.flat.as_ref().unwrap();
+            let fast_perm = Self::flat_perm_for_page(permissions, protection, 0);
+            let host_perm = Self::flat_host_perm_for_page(permissions);
+            let mut committed_runs: Vec<(u64, u64)> = Vec::new();
+            let mut run_start: Option<u64> = None;
+            let mut p = flat_start;
+            while p < flat_end {
+                if !self.pages.contains_key(&p) {
+                    if run_start.is_none() {
+                        run_start = Some(p);
                     }
-                    p += PAGE;
-                }
-                if let Some(rs) = run_start {
+                } else if let Some(rs) = run_start.take() {
                     if arena
-                        .commit_pages_with_host(rs, flat_end - rs, fast_perm, host_perm)
+                        .commit_pages_with_host(rs, p - rs, fast_perm, host_perm)
                         .is_err()
                     {
                         for (cs, cl) in committed_runs {
@@ -292,6 +312,19 @@ impl Memory {
                         }
                         return Err(8);
                     }
+                    committed_runs.push((rs, p - rs));
+                }
+                p += PAGE;
+            }
+            if let Some(rs) = run_start {
+                if arena
+                    .commit_pages_with_host(rs, flat_end - rs, fast_perm, host_perm)
+                    .is_err()
+                {
+                    for (cs, cl) in committed_runs {
+                        let _ = arena.decommit_pages(cs, cl);
+                    }
+                    return Err(8);
                 }
             }
         }
@@ -391,11 +424,9 @@ impl Memory {
         };
         // Coalesce actually-committed flat pages into contiguous decommit runs so
         // releasing large reserved-only ranges performs zero host mprotect/madvise syscalls.
-        let flat_size = self.flat_size();
-        let flat_end = inv_end.min(flat_size);
         let mut flat_runs: Vec<(u64, u64)> = Vec::new();
-        if inv_start < flat_end {
-            for &p in self.page_addresses.range(inv_start..flat_end) {
+        if let Some((flat_start, flat_end)) = self.flat_intersect(inv_start, inv_end) {
+            for &p in self.page_addresses.range(flat_start..flat_end) {
                 if let Some(last) = flat_runs.last_mut() {
                     if last.0 + last.1 == p {
                         last.1 += PAGE;

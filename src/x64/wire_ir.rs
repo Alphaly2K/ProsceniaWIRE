@@ -13,7 +13,7 @@ use super::lifter::{
     lift_x64_block_with_scratch, materialize_x64_flags, LiftScratch, X64_LF_A, X64_LF_B,
     X64_LF_OP, X64_LF_RES,
 };
-use super::memory::{Memory, PAGE};
+use super::memory::{Memory, PAGE, X64_FLAT_GUEST_BASE};
 use crate::ir::bcl_hle::{
     bcl_hle_jit_trampoline, dispatch as dispatch_bcl_hle, BclHleEntry, FlatMemView, HleResult,
     SparseReadFn,
@@ -495,6 +495,11 @@ impl IrMemBus for X64MemBus<'_> {
     #[inline(always)]
     fn flat_arena_ptrs(&self) -> (*mut u8, *const u8, u64) {
         self.mem.flat_arena_ptrs()
+    }
+
+    #[inline(always)]
+    fn flat_guest_base(&self) -> u64 {
+        self.mem.flat_guest_base()
     }
 
     #[inline(always)]
@@ -1084,7 +1089,7 @@ impl X64WireEngine {
     pub fn set_jit_enabled(&mut self, enabled: bool) -> bool {
         if enabled && SharedJitCache::is_supported() {
             if self.jit_cache.is_none() {
-                let jc = Arc::new(SharedJitCache::new());
+                let jc = Arc::new(SharedJitCache::with_flat_guest_base(X64_FLAT_GUEST_BASE));
                 for (guest_pc, entry) in self.shared_blocks.all_hle_entries() {
                     jc.install_bcl_hle_stub(
                         guest_pc,
@@ -1271,6 +1276,7 @@ impl X64WireEngine {
                     jit_frame.flat_mem_base = flat_mem_base;
                     jit_frame.flat_perm_base = flat_perm_base;
                     jit_frame.flat_arena_size = flat_arena_size;
+                    jit_frame.flat_guest_base = mem.flat_guest_base();
                     let mut ctx = X64JitCtx {
                         mem: mem as *mut Memory,
                         code_epoch: *code_epoch,
@@ -1357,10 +1363,11 @@ impl X64WireEngine {
                                 needs_fallback = true;
                             } else if let Some(entry) = shared_blocks.lookup_hle(jit_frame.pc) {
                                 let (fmem, fperm, fsize) = mem.flat_arena_ptrs();
-                                let view = FlatMemView::from_raw_with_sparse(
+                                let view = FlatMemView::from_raw_with_base_and_sparse(
                                     fmem as *const u8,
                                     fperm,
                                     fsize,
+                                    mem.flat_guest_base(),
                                     Some((
                                         x64_hle_sparse_read,
                                         (mem as &Memory) as *const Memory as *const c_void,
@@ -1381,6 +1388,12 @@ impl X64WireEngine {
                         }
                     }
                     let cached = l1[idx].block.as_deref().unwrap();
+                    if was_hle_fallback {
+                        let _ = jc.compile_hle_fallback_target(&cached.ir);
+                        if cached.touches_xmm {
+                            *jit_any_xmm = true;
+                        }
+                    }
                     let block_insns = cached.ir.guest_insns.max(1) as u64;
                     if jit_frame.retired.saturating_add(block_insns) > remaining {
                         break;
@@ -1499,10 +1512,11 @@ impl X64WireEngine {
                     ) {
                         if let Some(entry) = shared_blocks.lookup_hle(ir_cpu.pc) {
                             let (fmem, fperm, fsize) = bus.mem.flat_arena_ptrs();
-                            let view = FlatMemView::from_raw_with_sparse(
+                            let view = FlatMemView::from_raw_with_base_and_sparse(
                                 fmem as *const u8,
                                 fperm,
                                 fsize,
+                                bus.mem.flat_guest_base(),
                                 Some((
                                     x64_hle_sparse_read,
                                     (bus.mem as &Memory) as *const Memory as *const c_void,
@@ -1986,6 +2000,66 @@ mod tests {
             assert_eq!(cpu_fb.regs[4], init_rsp, "RSP balanced after fallback (jit={jit})");
             assert_eq!(engine.hle_hits(), 1, "hits unchanged on fallback (jit={jit})");
             assert_eq!(engine.hle_fallbacks(), 1, "expected 1 fallback (jit={jit})");
+
+            // 3. Second fallback exercises direct compiled fallback chaining in JIT mode!
+            let mut cpu_fb2 = Cpu64::new(CODE_BASE, init_rsp);
+            cpu_fb2.regs[1] = 0;
+            cpu_fb2.regs[2] = s_high;
+            cpu_fb2.regs[8] = 0;
+            cpu_fb2.regs[9] = 5;
+            let mut guard = 0;
+            while cpu_fb2.rip != stop && guard < 100 {
+                guard += 1;
+                match engine.try_execute(&mut cpu_fb2, &mut mem, 256, 0xF000_0000_0000_0000, |pc| {
+                    pc == stop
+                }) {
+                    Some(false) => {}
+                    Some(true) | None => cpu_fb2.step_fallback(&mut mem).unwrap(),
+                }
+            }
+            assert_eq!(cpu_fb2.rip, stop, "second fallback did not reach stop (jit={jit})");
+            assert_eq!(cpu_fb2.regs[0], 0x7777 + 100);
+            assert_eq!(cpu_fb2.regs[4], init_rsp);
+            assert_eq!(engine.hle_fallbacks(), 2, "expected 2 fallbacks (jit={jit})");
+        }
+    }
+
+    #[test]
+    fn x64_wire_engine_high_base_flat_arena_code_and_data_both_modes() {
+        // Place code at GameAssembly.dll-style 0x1_8000_0000 and data in VirtualAlloc(NULL)
+        // (> u32::MAX, inside high-base FlatArena), verifying both No-JIT and JIT paths!
+        let code_base = 0x1_8000_0000u64;
+        // mov rax, [rcx]
+        // add rax, rdx
+        // mov [rcx + 8], rax
+        // nop
+        let code: &[u8] = &[
+            0x48, 0x8B, 0x01, // mov rax, [rcx]
+            0x48, 0x01, 0xD0, // add rax, rdx
+            0x48, 0x89, 0x41, 0x08, // mov [rcx+8], rax
+            0x90,
+        ];
+        let stop = code_base + code.len() as u64;
+        for &jit in &[false, true] {
+            if jit && !SharedJitCache::is_supported() {
+                continue;
+            }
+            let mut mem = Memory::default();
+            mem.map_image(code_base, PAGE, READ | WRITE).unwrap();
+            mem.write(code_base, code).unwrap();
+            mem.protect(code_base, PAGE, READ | EXECUTE).unwrap();
+            let data = mem
+                .virtual_alloc(0, PAGE, crate::mem::MEM_RESERVE | crate::mem::MEM_COMMIT, 4)
+                .unwrap();
+            assert!(data > u32::MAX as u64);
+            mem.write_int(data, 8, 0x1000_0000_0000_0020).unwrap();
+
+            let mut cpu = Cpu64::new(code_base, data + 0x800);
+            cpu.regs[1] = data; // RCX
+            cpu.regs[2] = 0x22; // RDX
+            let (got, stats) = run_wire(cpu, mem, stop, jit, &[]);
+            assert!(stats.blocks_lifted > 0);
+            assert_eq!(got.regs[0], 0x1000_0000_0000_0042);
         }
     }
 }

@@ -847,60 +847,347 @@ pub const PK_AND64: u8 = 9;
 pub const PK_OR64: u8 = 10;
 pub const PK_LOAD64: u8 = 11;
 pub const PK_STORE64: u8 = 12;
-pub const PK_LOAD_PAIR64: u8 = 13;
-pub const PK_STORE_PAIR64: u8 = 14;
-pub const PK_ADD: u8 = 15;
-pub const PK_ADD_IMM: u8 = 16;
-pub const PK_SUB: u8 = 17;
-pub const PK_SUB_IMM: u8 = 18;
-pub const PK_ADDS: u8 = 19;
-pub const PK_ADDS_IMM: u8 = 20;
-pub const PK_SUBS: u8 = 21;
-pub const PK_SUBS_IMM: u8 = 22;
-pub const PK_AND: u8 = 23;
-pub const PK_AND_IMM: u8 = 24;
-pub const PK_ANDS: u8 = 25;
-pub const PK_ANDS_IMM: u8 = 26;
-pub const PK_OR: u8 = 27;
-pub const PK_OR_IMM: u8 = 28;
-pub const PK_XOR: u8 = 29;
-pub const PK_XOR_IMM: u8 = 30;
-pub const PK_LSL: u8 = 31;
-pub const PK_LSL_IMM: u8 = 32;
-pub const PK_LSR: u8 = 33;
-pub const PK_LSR_IMM: u8 = 34;
-pub const PK_ASR: u8 = 35;
-pub const PK_ASR_IMM: u8 = 36;
-pub const PK_MUL: u8 = 37;
-pub const PK_CSEL: u8 = 38;
-pub const PK_CSET: u8 = 39;
-pub const PK_SXT: u8 = 40;
-pub const PK_ZXT: u8 = 41;
-pub const PK_BFM: u8 = 42;
-pub const PK_LOAD: u8 = 43;
-pub const PK_LOAD_SIGNED: u8 = 44;
-pub const PK_STORE: u8 = 45;
-pub const PK_LOAD_PAIR: u8 = 46;
-pub const PK_STORE_PAIR: u8 = 47;
-pub const PK_SET_LAZY_FLAGS: u8 = 48;
-pub const PK_SET_NZCV: u8 = 49;
+pub const PK_LOAD32: u8 = 13;
+pub const PK_STORE32: u8 = 14;
+pub const PK_LOAD_PAIR64: u8 = 15;
+pub const PK_STORE_PAIR64: u8 = 16;
+pub const PK_ADD: u8 = 17;
+pub const PK_ADD_IMM: u8 = 18;
+pub const PK_SUB: u8 = 19;
+pub const PK_SUB_IMM: u8 = 20;
+pub const PK_ADDS: u8 = 21;
+pub const PK_ADDS_IMM: u8 = 22;
+pub const PK_SUBS: u8 = 23;
+pub const PK_SUBS_IMM: u8 = 24;
+pub const PK_AND: u8 = 25;
+pub const PK_AND_IMM: u8 = 26;
+pub const PK_ANDS: u8 = 27;
+pub const PK_ANDS_IMM: u8 = 28;
+pub const PK_OR: u8 = 29;
+pub const PK_OR_IMM: u8 = 30;
+pub const PK_XOR: u8 = 31;
+pub const PK_XOR_IMM: u8 = 32;
+pub const PK_LSL: u8 = 33;
+pub const PK_LSL_IMM: u8 = 34;
+pub const PK_LSR: u8 = 35;
+pub const PK_LSR_IMM: u8 = 36;
+pub const PK_ASR: u8 = 37;
+pub const PK_ASR_IMM: u8 = 38;
+pub const PK_MUL: u8 = 39;
+pub const PK_CSEL: u8 = 40;
+pub const PK_CSET: u8 = 41;
+pub const PK_SXT: u8 = 42;
+pub const PK_ZXT: u8 = 43;
+pub const PK_BFM: u8 = 44;
+pub const PK_LOAD: u8 = 45;
+pub const PK_LOAD_SIGNED: u8 = 46;
+pub const PK_STORE: u8 = 47;
+pub const PK_LOAD_PAIR: u8 = 48;
+pub const PK_STORE_PAIR: u8 = 49;
+pub const PK_SET_LAZY_FLAGS: u8 = 50;
+pub const PK_SET_NZCV: u8 = 51;
 // Cold / rare packed ops (handled outside the hot integer/memory jump table)
-pub const PK_LOAD_ABS: u8 = 50;
-pub const PK_FMOV_GPR_TO_FP: u8 = 51;
-pub const PK_FMOV_FP_TO_GPR: u8 = 52;
-pub const PK_FADD: u8 = 53;
-pub const PK_FSUB: u8 = 54;
-pub const PK_FMUL: u8 = 55;
-pub const PK_FDIV: u8 = 56;
-pub const PK_FCMP: u8 = 57;
-pub const PK_FABS: u8 = 58;
-pub const PK_FNEG: u8 = 59;
-pub const PK_FSQRT: u8 = 60;
-pub const PK_FRINT: u8 = 61;
+pub const PK_LOAD_ABS: u8 = 52;
+pub const PK_FMOV_GPR_TO_FP: u8 = 53;
+pub const PK_FMOV_FP_TO_GPR: u8 = 54;
+pub const PK_FADD: u8 = 55;
+pub const PK_FSUB: u8 = 56;
+pub const PK_FMUL: u8 = 57;
+pub const PK_FDIV: u8 = 58;
+pub const PK_FCMP: u8 = 59;
+pub const PK_FABS: u8 = 60;
+pub const PK_FNEG: u8 = 61;
+pub const PK_FSQRT: u8 = 62;
+pub const PK_FRINT: u8 = 63;
 /// Registered standard `.NET BCL` native HLE entry check (imm = packed `BclHleEntry`).
 pub const PK_BCL_HLE: u8 = 254;
 /// Delegates to `block.ir.ops[aux as usize]`.
 pub const PK_EXT: u8 = 255;
+
+// ---------------------------------------------------------------------------
+// Compact 32-byte PackedTerm representation for in-loop terminator chaining
+// ---------------------------------------------------------------------------
+
+pub const PT_JUMP: u8 = 0;
+pub const PT_BRANCH_COND: u8 = 1;
+pub const PT_CBZ64: u8 = 2;
+pub const PT_CBNZ64: u8 = 3;
+pub const PT_CALL_DIRECT: u8 = 4;
+pub const PT_RET: u8 = 5;
+pub const PT_CMP_BRANCH: u8 = 6;
+pub const PT_TST_BRANCH: u8 = 7;
+pub const PT_LOAD_BRANCH_ZERO: u8 = 8;
+pub const PT_BRANCH_ZERO32: u8 = 9;
+pub const PT_BRANCH_BIT: u8 = 10;
+pub const PT_CALL_INDIRECT: u8 = 11;
+pub const PT_SLOW: u8 = 12;
+
+/// Compact 32-byte pre-decoded block terminator with flat register slots and cached
+/// instruction count (`insns = guest_insns.max(1)`), enabling zero-call terminator
+/// evaluation and 2-way direct block chaining inside the packed interpreter loop.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PackedTerm {
+    pub kind: u8,
+    pub flags: u8,
+    pub r0: u8,
+    pub r1: u8,
+    pub insns: u32,
+    pub target0: u64,
+    pub target1: u64,
+    pub imm: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<PackedTerm>() == 32);
+
+impl PackedTerm {
+    pub const fn from_block(block: &IrBlock) -> Self {
+        let insns = if block.guest_insns == 0 {
+            1
+        } else {
+            block.guest_insns
+        };
+        let slow = Self {
+            kind: PT_SLOW,
+            flags: 0,
+            r0: 0,
+            r1: 0,
+            insns,
+            target0: 0,
+            target1: 0,
+            imm: 0,
+        };
+        match block.term {
+            BlockTerm::Fallthrough(next) | BlockTerm::Jump(next) => Self {
+                kind: PT_JUMP,
+                flags: 0,
+                r0: 0,
+                r1: 0,
+                insns,
+                target0: next,
+                target1: 0,
+                imm: 0,
+            },
+            BlockTerm::BranchCond {
+                cond,
+                target,
+                fallthrough,
+            } => Self {
+                kind: PT_BRANCH_COND,
+                flags: cond as u8,
+                r0: 0,
+                r1: 0,
+                insns,
+                target0: target,
+                target1: fallthrough,
+                imm: 0,
+            },
+            BlockTerm::BranchZero {
+                reg,
+                is_64,
+                nonzero,
+                target,
+                fallthrough,
+            } => match flat_gpr_slot(reg) {
+                Some(r0) => {
+                    if is_64 {
+                        Self {
+                            kind: if nonzero { PT_CBNZ64 } else { PT_CBZ64 },
+                            flags: 0,
+                            r0,
+                            r1: 0,
+                            insns,
+                            target0: target,
+                            target1: fallthrough,
+                            imm: 0,
+                        }
+                    } else {
+                        Self {
+                            kind: PT_BRANCH_ZERO32,
+                            flags: if nonzero { 1 } else { 0 },
+                            r0,
+                            r1: 0,
+                            insns,
+                            target0: target,
+                            target1: fallthrough,
+                            imm: 0,
+                        }
+                    }
+                }
+                None => slow,
+            },
+            BlockTerm::BranchBit {
+                reg,
+                bit,
+                nonzero,
+                target,
+                fallthrough,
+            } => match flat_gpr_slot(reg) {
+                Some(r0) => Self {
+                    kind: PT_BRANCH_BIT,
+                    flags: (bit & 63) | if nonzero { 0x80 } else { 0 },
+                    r0,
+                    r1: 0,
+                    insns,
+                    target0: target,
+                    target1: fallthrough,
+                    imm: 0,
+                },
+                None => slow,
+            },
+            BlockTerm::CallDirect {
+                target,
+                ret_pc,
+                link_reg,
+            } => match flat_gpr_slot(link_reg) {
+                Some(ZERO_SLOT) => Self {
+                    kind: PT_JUMP,
+                    flags: 0,
+                    r0: 0,
+                    r1: 0,
+                    insns,
+                    target0: target,
+                    target1: 0,
+                    imm: 0,
+                },
+                Some(r0) => Self {
+                    kind: PT_CALL_DIRECT,
+                    flags: 0,
+                    r0,
+                    r1: 0,
+                    insns,
+                    target0: target,
+                    target1: ret_pc,
+                    imm: 0,
+                },
+                None => slow,
+            },
+            BlockTerm::IndirectJump(reg) | BlockTerm::Return(reg) => match flat_gpr_slot(reg) {
+                Some(r0) => Self {
+                    kind: PT_RET,
+                    flags: 0,
+                    r0,
+                    r1: 0,
+                    insns,
+                    target0: 0,
+                    target1: 0,
+                    imm: 0,
+                },
+                None => slow,
+            },
+            BlockTerm::CallIndirect {
+                reg,
+                ret_pc,
+                link_reg,
+            } => match (flat_gpr_slot(reg), flat_gpr_slot(link_reg)) {
+                (Some(r0), Some(r1)) => Self {
+                    kind: PT_CALL_INDIRECT,
+                    flags: 0,
+                    r0,
+                    r1,
+                    insns,
+                    target0: 0,
+                    target1: ret_pc,
+                    imm: 0,
+                },
+                _ => slow,
+            },
+            BlockTerm::CmpBranch {
+                lhs,
+                rhs,
+                imm,
+                is_imm,
+                is_64,
+                cond,
+                target,
+                fallthrough,
+            } => match flat_gpr_slot(lhs) {
+                Some(r0) => {
+                    let r1 = if is_imm {
+                        0
+                    } else {
+                        match flat_gpr_slot(rhs) {
+                            Some(s) => s,
+                            None => return slow,
+                        }
+                    };
+                    Self {
+                        kind: PT_CMP_BRANCH,
+                        flags: (cond as u8)
+                            | if is_imm { 0x40 } else { 0 }
+                            | if is_64 { 0x80 } else { 0 },
+                        r0,
+                        r1,
+                        insns,
+                        target0: target,
+                        target1: fallthrough,
+                        imm,
+                    }
+                }
+                None => slow,
+            },
+            BlockTerm::TstBranch {
+                lhs,
+                rhs,
+                imm,
+                is_imm,
+                is_64,
+                nonzero,
+                target,
+                fallthrough,
+            } => match flat_gpr_slot(lhs) {
+                Some(r0) => {
+                    let r1 = if is_imm {
+                        0
+                    } else {
+                        match flat_gpr_slot(rhs) {
+                            Some(s) => s,
+                            None => return slow,
+                        }
+                    };
+                    Self {
+                        kind: PT_TST_BRANCH,
+                        flags: (if nonzero { 1 } else { 0 })
+                            | if is_imm { 0x40 } else { 0 }
+                            | if is_64 { 0x80 } else { 0 },
+                        r0,
+                        r1,
+                        insns,
+                        target0: target,
+                        target1: fallthrough,
+                        imm,
+                    }
+                }
+                None => slow,
+            },
+            BlockTerm::LoadBranchZero {
+                reg,
+                addr,
+                offset,
+                width,
+                is_64,
+                nonzero,
+                target,
+                fallthrough,
+            } => match (flat_gpr_slot(reg), flat_gpr_slot(addr)) {
+                (Some(r0), Some(r1)) => Self {
+                    kind: PT_LOAD_BRANCH_ZERO,
+                    flags: (width as u8)
+                        | if nonzero { 0x40 } else { 0 }
+                        | if is_64 { 0x80 } else { 0 },
+                    r0,
+                    r1,
+                    insns,
+                    target0: target,
+                    target1: fallthrough,
+                    imm: offset as u64,
+                },
+                _ => slow,
+            },
+            BlockTerm::HostStub(_) | BlockTerm::Trap(_) => slow,
+        }
+    }
+}
 
 /// Compact 16-byte flat-indexed `WireIR` instruction.
 ///

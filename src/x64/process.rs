@@ -6,7 +6,7 @@ use super::{
         lift_x64_block_with_scratch, materialize_x64_flags, LiftScratch, X64_LF_A, X64_LF_B,
         X64_LF_OP, X64_LF_RES,
     },
-    memory::{Memory, PAGE, READ, WRITE},
+    memory::{Memory, PAGE, READ, WRITE, X64_FLAT_GUEST_BASE},
     pe::{Exports64, Pe64},
     runtime::{Control, Runtime64, Spawn},
 };
@@ -684,7 +684,9 @@ impl Process64 {
         let mut wire_ir =
             super::wire_ir::X64WireEngine::with_shared_blocks(Arc::clone(&shared_blocks));
         let shared_jit = if jit_from_env && wire_ir.set_jit_enabled(true) {
-            Some(Arc::new(SharedJitCache::new()))
+            Some(Arc::new(SharedJitCache::with_flat_guest_base(
+                X64_FLAT_GUEST_BASE,
+            )))
         } else {
             None
         };
@@ -754,7 +756,7 @@ impl Process64 {
         let active = self.wire_ir.set_jit_enabled(enabled);
         if active {
             if self.shared_jit.is_none() {
-                let jc = Arc::new(SharedJitCache::new());
+                let jc = Arc::new(SharedJitCache::with_flat_guest_base(X64_FLAT_GUEST_BASE));
                 for (guest_pc, entry) in self.shared_blocks.all_hle_entries() {
                     jc.install_bcl_hle_stub(
                         guest_pc,
@@ -806,7 +808,7 @@ impl Process64 {
     pub fn shared_jit(&self) -> Option<Arc<SharedJitCache>> {
         self.shared_jit.as_ref().map(Arc::clone)
     }
-    /// Borrow the unified lock-free `FlatArena` backing guest addresses `< FLAT_ARENA_SIZE`.
+    /// Borrow the unified lock-free `FlatArena` backing guest addresses inside `[guest_base, guest_end)`.
     pub fn flat_arena(&self) -> Option<Arc<FlatArena>> {
         if let Some(mc) = self.active_multicore.as_ref() {
             mc.flat.as_ref().map(Arc::clone)
@@ -828,7 +830,10 @@ impl Process64 {
     pub fn read_shared_guest(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
         if let Some(mc) = self.active_multicore.as_ref() {
             if let Some(flat) = mc.flat.as_ref() {
-                if addr.saturating_add(out.len() as u64) <= flat.size()
+                if addr >= flat.guest_base()
+                    && addr
+                        .checked_add(out.len() as u64)
+                        .is_some_and(|end| end <= flat.guest_end())
                     && flat.read_bytes(addr, out).is_ok()
                 {
                     return Ok(());
@@ -844,7 +849,10 @@ impl Process64 {
     pub fn write_shared_guest(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
         if let Some(mc) = self.active_multicore.as_ref() {
             if let Some(flat) = mc.flat.as_ref() {
-                if addr.saturating_add(data.len() as u64) <= flat.size()
+                if addr >= flat.guest_base()
+                    && addr
+                        .checked_add(data.len() as u64)
+                        .is_some_and(|end| end <= flat.guest_end())
                     && flat.write_bytes(addr, data).is_ok()
                 {
                     return Ok(());
@@ -2361,8 +2369,13 @@ impl MulticoreState {
     }
 
     #[inline]
-    fn flat_size(&self) -> u64 {
-        self.flat.as_ref().map_or(0, |a| a.size())
+    fn flat_guest_base(&self) -> u64 {
+        self.flat.as_ref().map_or(0, |a| a.guest_base())
+    }
+
+    #[inline]
+    fn flat_contains(&self, page_base: u64) -> bool {
+        self.flat.as_ref().is_some_and(|a| a.contains_addr(page_base))
     }
 
     #[inline]
@@ -2872,7 +2885,7 @@ extern "C" fn mc_tlb_fill_rd(ctx: *mut c_void, tlb_state: *mut c_void, addr: u64
     let page_base = addr & MC_PAGE_MASK;
     // Only cache FlatArena pages (backed by stable `Arc<FlatArena>` mmap) in per-vCPU TLBs;
     // sparse heap pages route through `mc_mem_read_slow` under `RwLock` to prevent any UAF.
-    if page_base >= ctx.state.flat_size() {
+    if !ctx.state.flat_contains(page_base) {
         return 0;
     }
     let ptr = {
@@ -2901,7 +2914,7 @@ extern "C" fn mc_tlb_fill_rd(ctx: *mut c_void, tlb_state: *mut c_void, addr: u64
 extern "C" fn mc_tlb_fill_wr(ctx: *mut c_void, tlb_state: *mut c_void, addr: u64) -> i32 {
     let ctx = unsafe { &mut *(ctx as *mut McJitCtx<'_>) };
     let page_base = addr & MC_PAGE_MASK;
-    if page_base >= ctx.state.flat_size() {
+    if !ctx.state.flat_contains(page_base) {
         return 0;
     }
     let ptr = {
@@ -2939,6 +2952,7 @@ static MC_JIT_HELPERS: JitHelpers = JitHelpers {
 struct MultiCoreMemBus<'a> {
     state: &'a MulticoreState,
     flat_ptrs: (*mut u8, *const u8, u64),
+    flat_guest_base: u64,
     tlb: &'a mut [JitTlbSlot; TLB_ENTRIES],
     code_epoch: u64,
     smc_hit: bool,
@@ -2954,10 +2968,18 @@ impl<'a> MultiCoreMemBus<'a> {
         Self {
             state,
             flat_ptrs: state.flat_ptrs(),
+            flat_guest_base: state.flat_guest_base(),
             tlb,
             code_epoch,
             smc_hit: false,
         }
+    }
+
+    #[inline(always)]
+    fn page_in_flat(&self, page_base: u64) -> bool {
+        page_base
+            .checked_sub(self.flat_guest_base)
+            .is_some_and(|off| off < self.flat_ptrs.2)
     }
 
     #[inline]
@@ -2965,7 +2987,8 @@ impl<'a> MultiCoreMemBus<'a> {
         let offset = (addr & 0xFFF) as usize;
         let same_page = offset <= (4096 - N);
         let page_base = addr & MC_PAGE_MASK;
-        if same_page && page_base < self.flat_ptrs.2 {
+        let in_flat = same_page && self.page_in_flat(page_base);
+        if in_flat {
             let slot = &self.tlb[mc_tlb_index(page_base)];
             if slot.tag_rd == page_base && !slot.page_ptr.is_null() {
                 return Ok(unsafe {
@@ -2974,7 +2997,7 @@ impl<'a> MultiCoreMemBus<'a> {
             }
         }
         let mut mem = self.state.memory.write().unwrap_or_else(|e| e.into_inner());
-        if same_page && page_base < self.flat_ptrs.2 {
+        if in_flat {
             let ptr = mem.0.wire_tlb_page_ptr(page_base, false);
             if !ptr.is_null() {
                 let slot = &mut self.tlb[mc_tlb_index(page_base)];
@@ -3005,7 +3028,8 @@ impl<'a> MultiCoreMemBus<'a> {
         let offset = (addr & 0xFFF) as usize;
         let same_page = offset <= (4096 - N);
         let page_base = addr & MC_PAGE_MASK;
-        if same_page && page_base < self.flat_ptrs.2 {
+        let in_flat = same_page && self.page_in_flat(page_base);
+        if in_flat {
             let slot = &self.tlb[mc_tlb_index(page_base)];
             if slot.tag_wr == page_base && !slot.page_ptr.is_null() {
                 unsafe {
@@ -3015,7 +3039,7 @@ impl<'a> MultiCoreMemBus<'a> {
             }
         }
         let mut mem = self.state.memory.write().unwrap_or_else(|e| e.into_inner());
-        if same_page && page_base < self.flat_ptrs.2 {
+        if in_flat {
             let ptr = mem.0.wire_tlb_page_ptr(page_base, true);
             if !ptr.is_null() {
                 let slot = &mut self.tlb[mc_tlb_index(page_base)];
@@ -3099,6 +3123,10 @@ impl IrMemBus for MultiCoreMemBus<'_> {
     #[inline(always)]
     fn flat_arena_ptrs(&self) -> (*mut u8, *const u8, u64) {
         self.flat_ptrs
+    }
+    #[inline(always)]
+    fn flat_guest_base(&self) -> u64 {
+        self.flat_guest_base
     }
     #[inline(always)]
     fn hle_sparse_read(
@@ -3210,6 +3238,7 @@ fn run_vcpu_wire_slice(
                 vcpu.jit_frame.flat_mem_base = flat_mem_base;
                 vcpu.jit_frame.flat_perm_base = flat_perm_base;
                 vcpu.jit_frame.flat_arena_size = flat_arena_size;
+                vcpu.jit_frame.flat_guest_base = state.flat_guest_base();
                 vcpu.jit_frame.hle_sparse_read = Some(mc_hle_sparse_read);
                 vcpu.jit_frame.hle_sparse_ctx =
                     (state as *const MulticoreState) as *const c_void;
@@ -3269,10 +3298,11 @@ fn run_vcpu_wire_slice(
                             needs_fallback = true;
                         } else if let Some(entry) = state.shared_blocks.lookup_hle(pc) {
                             let (fmem, fperm, fsize) = state.flat_ptrs();
-                            let view = FlatMemView::from_raw_with_sparse(
+                            let view = FlatMemView::from_raw_with_base_and_sparse(
                                 fmem as *const u8,
                                 fperm,
                                 fsize,
+                                state.flat_guest_base(),
                                 Some((
                                     mc_hle_sparse_read,
                                     (state as *const MulticoreState) as *const c_void,
@@ -3294,6 +3324,12 @@ fn run_vcpu_wire_slice(
                 }
                 let has_atomic = vcpu.l1[idx].has_atomic;
                 let cached = Arc::clone(vcpu.l1[idx].block.as_ref().unwrap());
+                if was_hle_fallback {
+                    let _ = jc.compile_hle_fallback_target(&cached.ir);
+                    if cached.touches_xmm {
+                        vcpu.jit_any_xmm = true;
+                    }
+                }
                 let block_insns = cached.ir.guest_insns.max(1) as u64;
                 if vcpu.jit_frame.retired.saturating_add(block_insns) > remaining {
                     break;
@@ -3409,10 +3445,11 @@ fn run_vcpu_wire_slice(
             if !vcpu.fill_l1(state, prev_pc, &is_boundary) {
                 if let Some(entry) = state.shared_blocks.lookup_hle(prev_pc) {
                     let (fmem, fperm, fsize) = state.flat_ptrs();
-                    let view = FlatMemView::from_raw_with_sparse(
+                    let view = FlatMemView::from_raw_with_base_and_sparse(
                         fmem as *const u8,
                         fperm,
                         fsize,
+                        state.flat_guest_base(),
                         Some((
                             mc_hle_sparse_read,
                             (state as *const MulticoreState) as *const c_void,

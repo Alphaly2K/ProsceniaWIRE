@@ -1138,3 +1138,249 @@ fn c_abi_bcl_hle_win64_x64_register_and_stats() {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn c_abi_bcl_hle_span_helpers_arm64_and_win64() {
+    use wire::ir::bcl_hle::{
+        WIRE_HLE_SPAN_INDEX_OF_BYTE, WIRE_HLE_SPAN_INDEX_OF_BYTE_NUINT,
+        WIRE_HLE_SPAN_SEQUENCE_EQUAL,
+    };
+
+    let valid_layout = WireHleBclLayout {
+        struct_size: std::mem::size_of::<WireHleBclLayout>() as u32,
+        string_len_off: 16,
+        string_chars_off: 20,
+        array_len_off: 24,
+        array_data_off: 32,
+        flags: 0,
+    };
+
+    let verify_host = |host: *mut WireDllHost, seq_pc: u64, idx_i32_pc: u64, idx_nuint_pc: u64| unsafe {
+        assert_eq!(
+            wire_dllhost_register_hle(host, seq_pc, WIRE_HLE_SPAN_SEQUENCE_EQUAL, &valid_layout),
+            0
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(host, idx_i32_pc, WIRE_HLE_SPAN_INDEX_OF_BYTE, &valid_layout),
+            0
+        );
+        assert_eq!(
+            wire_dllhost_register_hle(
+                host,
+                idx_nuint_pc,
+                WIRE_HLE_SPAN_INDEX_OF_BYTE_NUINT,
+                &valid_layout
+            ),
+            0
+        );
+
+        let a = wire_dllhost_alloc(host, 64);
+        let b = wire_dllhost_alloc(host, 64);
+        let data_a: [u8; 16] = *b"ProsceniaWIRE_v2";
+        let mut data_b = data_a;
+        assert_eq!(wire_dllhost_write(host, a, data_a.as_ptr(), data_a.len()), 0);
+        assert_eq!(wire_dllhost_write(host, b, data_b.as_ptr(), data_b.len()), 0);
+
+        for jit in [0i32, 1i32] {
+            wire_dllhost_set_jit_enabled(host, jit);
+            let mut out = WireVal::void();
+            let mut err = [0 as c_char; 256];
+
+            // SequenceEqual match -> 1
+            let seq_args = [WireVal::ptr(a), WireVal::ptr(b), WireVal::u64(16)];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    seq_pc,
+                    seq_args.as_ptr(),
+                    seq_args.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo, 1);
+
+            // SequenceEqual null ptr with len > 0 -> fallback sentinel 0x6666
+            let seq_fb = [WireVal::ptr(0), WireVal::ptr(b), WireVal::u64(4)];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    seq_pc,
+                    seq_fb.as_ptr(),
+                    seq_fb.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo, 0x6666);
+
+            // IndexOf(ref byte, byte, int) -> finds 'W' at index 9
+            let idx_args = [WireVal::ptr(a), WireVal::u64(b'W' as u64), WireVal::i64(16)];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    idx_i32_pc,
+                    idx_args.as_ptr(),
+                    idx_args.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo as u32 as i32, 9);
+
+            // IndexOf(ref byte, byte, int) negative length -> fallback sentinel 0x7777
+            let idx_fb = [WireVal::ptr(a), WireVal::u64(b'W' as u64), WireVal::i64(-1)];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    idx_i32_pc,
+                    idx_fb.as_ptr(),
+                    idx_fb.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo, 0x7777);
+
+            // IndexOf(ref byte, byte, nuint) -> finds '2' at index 15
+            let idxn_args = [WireVal::ptr(a), WireVal::u64(b'2' as u64), WireVal::u64(16)];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    idx_nuint_pc,
+                    idxn_args.as_ptr(),
+                    idxn_args.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo as u32 as i32, 15);
+
+            // IndexOf(ref byte, byte, nuint) length > i32::MAX -> fallback sentinel 0x8888
+            let idxn_fb = [
+                WireVal::ptr(a),
+                WireVal::u64(b'2' as u64),
+                WireVal::u64(0x0000_0001_0000_0010),
+            ];
+            assert_eq!(
+                wire_dllhost_call_v2(
+                    host,
+                    idx_nuint_pc,
+                    idxn_fb.as_ptr(),
+                    idxn_fb.len(),
+                    WireValKind::U64 as u32,
+                    8,
+                    100_000,
+                    &mut out,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out.lo, 0x8888);
+        }
+
+        // Flip 1 byte in b and verify SequenceEqual -> 0
+        data_b[15] = b'3';
+        assert_eq!(wire_dllhost_write(host, b, data_b.as_ptr(), data_b.len()), 0);
+        let mut out = WireVal::void();
+        let mut err = [0 as c_char; 256];
+        let seq_args = [WireVal::ptr(a), WireVal::ptr(b), WireVal::u64(16)];
+        assert_eq!(
+            wire_dllhost_call_v2(
+                host,
+                seq_pc,
+                seq_args.as_ptr(),
+                seq_args.len(),
+                WireValKind::U64 as u32,
+                8,
+                100_000,
+                &mut out,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            0
+        );
+        assert_eq!(out.lo, 0);
+
+        assert_eq!(wire_dllhost_hle_hits(host), 7);
+        assert_eq!(wire_dllhost_hle_fallbacks(host), 6);
+        wire_dllhost_free(host, b);
+        wire_dllhost_free(host, a);
+    };
+
+    // 1. ARM64 synthetic host with 3 distinct fallback sentinels:
+    //    +0x00: movz w0, #0x6666; ret
+    //    +0x08: movz w0, #0x7777; ret
+    //    +0x10: movz w0, #0x8888; ret
+    let arm_code = vec![
+        0x528C_CCC0u32, 0xD65F_03C0u32,
+        0x528E_EEE0u32, 0xD65F_03C0u32,
+        0x5291_1100u32, 0xD65F_03C0u32,
+    ];
+    let (arm_proc, arm_base, _) =
+        Arm64Process::from_synthetic(&arm_code, Arm64AbiKind::Aapcs64, &[]).unwrap();
+    let arm_host = WireDllHost::from_backend(HostBackend::Arm64Ir(arm_proc));
+    verify_host(arm_host, arm_base, arm_base + 8, arm_base + 16);
+    unsafe {
+        wire_dllhost_destroy(arm_host);
+    }
+
+    // 2. Win64 x86-64 synthetic DLL with 3 distinct fallback sentinels
+    let mut x64_code = vec![0x90u8; 0x50];
+    x64_code[0x00..0x06].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    x64_code[0x10..0x16].copy_from_slice(&[0xb8, 0x66, 0x66, 0x00, 0x00, 0xc3]);
+    x64_code[0x20..0x26].copy_from_slice(&[0xb8, 0x77, 0x77, 0x00, 0x00, 0xc3]);
+    x64_code[0x30..0x36].copy_from_slice(&[0xb8, 0x88, 0x88, 0x00, 0x00, 0xc3]);
+    let dll_bytes = build_minimal_pe64_dll(
+        &x64_code,
+        &[("span_seq", 0x10), ("span_idx32", 0x20), ("span_idx64", 0x30)],
+    );
+    let tmp_dir =
+        std::env::temp_dir().join(format!("wire_dllhost_span_x64_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dll_path = tmp_dir.join("test_span_x64.dll");
+    std::fs::write(&dll_path, &dll_bytes).unwrap();
+    unsafe {
+        let c_path = CString::new(dll_path.to_str().unwrap()).unwrap();
+        let mut err = [0 as c_char; 256];
+        let x64_host = wire_dllhost_load(c_path.as_ptr(), 100_000, err.as_mut_ptr(), err.len());
+        assert!(!x64_host.is_null(), "load failed: {:?}", CStr::from_ptr(err.as_ptr()));
+        let seq_pc = wire_dllhost_find_export(x64_host, CString::new("span_seq").unwrap().as_ptr());
+        let idx32_pc =
+            wire_dllhost_find_export(x64_host, CString::new("span_idx32").unwrap().as_ptr());
+        let idx64_pc =
+            wire_dllhost_find_export(x64_host, CString::new("span_idx64").unwrap().as_ptr());
+        assert_ne!(seq_pc, 0);
+        assert_ne!(idx32_pc, 0);
+        assert_ne!(idx64_pc, 0);
+        verify_host(x64_host, seq_pc, idx32_pc, idx64_pc);
+        wire_dllhost_destroy(x64_host);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

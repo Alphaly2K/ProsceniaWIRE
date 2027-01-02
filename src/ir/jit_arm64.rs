@@ -228,8 +228,9 @@ mod imp {
         pub flat_mem_base: *mut u8,            // 1080
         pub flat_perm_base: *const u8,         // 1088
         pub flat_arena_size: u64,              // 1096
-        pub hle_sparse_read: Option<crate::ir::bcl_hle::SparseReadFn>, // 1104
-        pub hle_sparse_ctx: *const c_void,     // 1112
+        pub flat_guest_base: u64,              // 1104
+        pub hle_sparse_read: Option<crate::ir::bcl_hle::SparseReadFn>, // 1112
+        pub hle_sparse_ctx: *const c_void,     // 1120
     }
 
     impl JitCpuFrame {
@@ -268,6 +269,7 @@ mod imp {
                 flat_mem_base: std::ptr::null_mut(),
                 flat_perm_base: std::ptr::null(),
                 flat_arena_size: 0,
+                flat_guest_base: 0,
                 hle_sparse_read: None,
                 hle_sparse_ctx: std::ptr::null(),
             }
@@ -305,6 +307,7 @@ mod imp {
     const OFF_FLAT_MEM_BASE: u32 = 1080;
     const OFF_FLAT_PERM_BASE: u32 = 1088;
     const OFF_FLAT_ARENA_SIZE: u32 = 1096;
+    const OFF_FLAT_GUEST_BASE: u32 = 1104;
 
     const OFF_H_READ_SLOW: u32 = 0;
     const OFF_H_WRITE_SLOW: u32 = 8;
@@ -363,6 +366,9 @@ mod imp {
         assert!(std::mem::offset_of!(JitCpuFrame, flat_perm_base) == OFF_FLAT_PERM_BASE as usize);
     const _: () = assert!(
         std::mem::offset_of!(JitCpuFrame, flat_arena_size) == OFF_FLAT_ARENA_SIZE as usize
+    );
+    const _: () = assert!(
+        std::mem::offset_of!(JitCpuFrame, flat_guest_base) == OFF_FLAT_GUEST_BASE as usize
     );
 
     const _: () = assert!(std::mem::offset_of!(JitHelpers, mem_read_slow) == OFF_H_READ_SLOW as usize);
@@ -881,6 +887,13 @@ mod imp {
     }
 
     #[inline]
+    fn emit_store_pinned_caller_saved(a: &mut Asm) {
+        a.stp_x(4, 5, X_FRAME, 0);
+        a.stp_x(6, 7, X_FRAME, 16);
+        a.str_x(8, X_FRAME, 32);
+    }
+
+    #[inline]
     fn emit_reload_pinned_caller_saved(a: &mut Asm) {
         a.ldp_x(4, 5, X_FRAME, 0);
         a.ldp_x(6, 7, X_FRAME, 16);
@@ -1334,6 +1347,11 @@ mod imp {
             // AND Xd, Xn, #2 (N=1, immr=63, imms=0; does NOT touch NZCV)
             self.emit(0x927F_0000 | ((rn & 31) << 5) | (rd & 31));
         }
+        fn eor_imm_bit32(&mut self, rd: u32, rn: u32) {
+            // EOR Xd, Xn, #0x1_0000_0000 (N=1, immr=32, imms=0; does NOT touch NZCV)
+            debug_assert!(rd != X_ZR && rn != X_ZR);
+            self.emit(0xD260_0000 | ((rn & 31) << 5) | (rd & 31));
+        }
         fn orr_reg_lsr(&mut self, sf: u32, rd: u32, rn: u32, rm: u32, shift: u32) {
             // ORR rd, rn, rm, LSR #shift (does NOT touch NZCV)
             self.emit(
@@ -1642,12 +1660,12 @@ mod imp {
 
     type JitEnterFn = extern "C" fn(*mut JitCpuFrame, *const u8) -> u32;
 
-    fn emit_trampoline() -> Vec<u32> {
+    fn emit_trampoline(expected_guest_base: u64) -> Vec<u32> {
         let mut a = Asm::new();
         // Save X19..X28, X29, X30 (12 regs = 96 bytes) + 48-byte scratch buffer at [SP, #0..48]:
         //   [SP, #0..16]   = saved addr/val across slow-path helper calls
         //   [SP, #16..32]  = 16-byte aligned out buffer for 128-bit slow read helper
-        //   [SP, #32..48]  = saved host X30 across slow-path helper BLR calls
+        //   [SP, #32..48]  = saved host X30 / NZCV across slow-path helper BLR calls
         //   [SP, #48..128] = saved X19..X28
         //   [SP, #128..144]= saved X29, X30
         //   [SP, #144..152]= saved exclusive addr (same-block LoadExclusive/StoreExclusive)
@@ -1664,14 +1682,22 @@ mod imp {
         a.ldr_x(X_RET, X_FRAME, OFF_RETIRED);
         a.ldr_x(X_BUD, X_FRAME, OFF_BUDGET_LIMIT);
         a.ldr_x(X_DISP, X_FRAME, OFF_DISPATCH_PTR);
-        // Load flat-arena base/perm pointers when `flat_arena_size == FLAT_ARENA_SIZE` and
-        // both pointers are non-null. Otherwise (Win64 Memory64 / sparse-only mode), bind
-        // `X_MEM_BASE = 0` and `X_PERM_BASE = zero_perm_table_ptr()` so flat-arena perm
-        // checks fall through cleanly to the out-of-line L1 TLB / slow-helper fallback.
+        // Load flat-arena base/perm pointers when `flat_arena_size == FLAT_ARENA_SIZE`,
+        // `flat_guest_base == expected_guest_base`, and both pointers are non-null.
+        // Otherwise bind `X_MEM_BASE = 0` and `X_PERM_BASE = zero_perm_table_ptr()` so flat-arena
+        // perm checks fall through cleanly to the out-of-line L1 TLB / slow-helper fallback.
         a.ldr_x(T0, X_FRAME, OFF_FLAT_ARENA_SIZE);
         a.mov_imm64(T1, FLAT_ARENA_SIZE);
         a.cmp_reg(1, T0, T1);
         let j_no_flat_sz = a.b_cond_placeholder(Cond::Ne as u32);
+        a.ldr_x(T0, X_FRAME, OFF_FLAT_GUEST_BASE);
+        let j_no_flat_base = if expected_guest_base == 0 {
+            a.cbnz_placeholder(1, T0)
+        } else {
+            a.mov_imm64(T1, expected_guest_base);
+            a.cmp_reg(1, T0, T1);
+            a.b_cond_placeholder(Cond::Ne as u32)
+        };
         a.ldr_x(X_MEM_BASE, X_FRAME, OFF_FLAT_MEM_BASE);
         let j_no_flat_mem = a.cbz_placeholder(1, X_MEM_BASE);
         a.ldr_x(X_PERM_BASE, X_FRAME, OFF_FLAT_PERM_BASE);
@@ -1679,6 +1705,7 @@ mod imp {
         let j_flat_ok = a.b_placeholder();
         let no_flat_pos = a.pos();
         a.patch_cond_or_cb(j_no_flat_sz, no_flat_pos);
+        a.patch_cond_or_cb(j_no_flat_base, no_flat_pos);
         a.patch_cond_or_cb(j_no_flat_mem, no_flat_pos);
         a.patch_cond_or_cb(j_no_flat_perm, no_flat_pos);
         a.mov_reg(1, X_MEM_BASE, X_ZR);
@@ -2589,6 +2616,7 @@ mod imp {
     struct Compiler<'a> {
         a: Asm,
         cache: Vec<CachedSlot>,
+        flat_guest_base: u64,
         reads_nzcv: bool,
         writes_nzcv: bool,
         nzcv_written_before: Vec<bool>,
@@ -2605,7 +2633,7 @@ mod imp {
     }
 
     impl<'a> Compiler<'a> {
-        fn new(block: &'a IrBlock) -> Self {
+        fn new(block: &'a IrBlock, flat_guest_base: u64) -> Self {
             let uses = count_reg_uses(block);
             let mut cache = Vec::with_capacity(CACHE_POOL.len());
             for (i, &(guest, _)) in uses.iter().take(CACHE_POOL.len()).enumerate() {
@@ -2641,6 +2669,7 @@ mod imp {
             Self {
                 a: Asm::new(),
                 cache,
+                flat_guest_base,
                 reads_nzcv,
                 writes_nzcv,
                 nzcv_written_before,
@@ -2874,6 +2903,39 @@ mod imp {
             scratch
         }
 
+        /// Translate guest EA `src` to arena offset `off = src - flat_guest_base` without
+        /// clobbering NZCV or `src`:
+        /// - `flat_guest_base == 0` (ARM64): **0 instructions**, returns `src` directly.
+        /// - `flat_guest_base == 0x1_0000_0000` (Win64X64 4 GiB window): **1 instruction**
+        ///   (`EOR dst, src, #0x1_0000_0000`), exact in `[0x1_0000_0000, 0x2_0000_0000)` and
+        ///   guaranteed `(dst >> 32) != 0` everywhere outside.
+        /// - Arbitrary 4 KiB-aligned `flat_guest_base`: `mov_imm64(tmp, base); sub dst, src, tmp`.
+        #[inline]
+        fn emit_flat_offset_asm(
+            a: &mut Asm,
+            flat_guest_base: u64,
+            dst: u32,
+            src: u32,
+            tmp: u32,
+        ) -> u32 {
+            if flat_guest_base == 0 {
+                src
+            } else if flat_guest_base == 0x1_0000_0000 && FLAT_ARENA_SIZE == 0x1_0000_0000 {
+                a.eor_imm_bit32(dst, src);
+                dst
+            } else {
+                debug_assert!(tmp != src && dst != tmp);
+                a.mov_imm64(tmp, flat_guest_base);
+                a.sub_reg(1, dst, src, tmp);
+                dst
+            }
+        }
+
+        #[inline]
+        fn emit_flat_offset(&mut self, dst: u32, src: u32, tmp: u32) -> u32 {
+            Self::emit_flat_offset_asm(&mut self.a, self.flat_guest_base, dst, src, tmp)
+        }
+
         /// Emit a zero-NZCV-clobber flat-arena permission test on `T_EX0` (already loaded from
         /// `[X_PERM_BASE, T3]`), branching out-of-line if `bit` (`0 = READ`, `1 = WRITE`) is 0.
         #[inline]
@@ -3097,23 +3159,25 @@ mod imp {
         ) {
             let save_nzcv = self.nzcv_live_at_cur();
 
-            // 1. Bounds (< FLAT_ARENA_SIZE) + natural alignment check (ZERO NZCV clobber!).
-            //    Compute `T3 = addr >> 12` in parallel so it is ready for `ldrb [X_PERM_BASE, T3]`.
-            self.a.lsr_imm_64(T3, addr_host, 12);
-            let bounds_at = self.emit_flat_bounds_align_check(addr_host, width);
+            // 1. Translate EA -> arena offset (0 insns when flat_guest_base == 0, 1 EOR on Win64X64),
+            //    check bounds (< FLAT_ARENA_SIZE) + natural alignment (ZERO NZCV clobber!), and
+            //    compute `T3 = off >> 12` in parallel for `ldrb [X_PERM_BASE, T3]`.
+            let off_reg = self.emit_flat_offset(T_EX1, addr_host, T_EX0);
+            self.a.lsr_imm_64(T3, off_reg, 12);
+            let bounds_at = self.emit_flat_bounds_align_check(off_reg, width);
 
             // 2. Live 4 KiB page permission check: bit 0 = Perm::READ (ZERO NZCV clobber!).
             self.a.ldr_b_reg(T_EX0, X_PERM_BASE, T3);
             let perm_at = self.emit_flat_perm_branch(false);
 
-            // 3. Direct flat-arena memory read: [X_MEM_BASE, addr_host] (ZERO NZCV clobber!).
+            // 3. Direct flat-arena memory read: [X_MEM_BASE, off_reg] (ZERO NZCV clobber!).
             if is_fp {
-                Self::emit_store_fp_result(&mut self.a, X_MEM_BASE, addr_host, width, out_host);
+                Self::emit_store_fp_result(&mut self.a, X_MEM_BASE, off_reg, width, out_host);
             } else {
                 Self::emit_load_int_result(
                     &mut self.a,
                     X_MEM_BASE,
-                    addr_host,
+                    off_reg,
                     width,
                     signed,
                     is_64,
@@ -3154,20 +3218,22 @@ mod imp {
         ) {
             let save_nzcv = self.nzcv_live_at_cur();
 
-            // 1. Bounds (< FLAT_ARENA_SIZE) + natural alignment check (ZERO NZCV clobber!).
-            //    Compute `T3 = addr >> 12` in parallel so it is ready for `ldrb [X_PERM_BASE, T3]`.
-            self.a.lsr_imm_64(T3, addr_host, 12);
-            let bounds_at = self.emit_flat_bounds_align_check(addr_host, width);
+            // 1. Translate EA -> arena offset (0 insns when flat_guest_base == 0, 1 EOR on Win64X64),
+            //    check bounds (< FLAT_ARENA_SIZE) + natural alignment (ZERO NZCV clobber!), and
+            //    compute `T3 = off >> 12` in parallel for `ldrb [X_PERM_BASE, T3]`.
+            let off_reg = self.emit_flat_offset(T_EX1, addr_host, T_EX0);
+            self.a.lsr_imm_64(T3, off_reg, 12);
+            let bounds_at = self.emit_flat_bounds_align_check(off_reg, width);
 
             // 2. Live 4 KiB page permission check: bit 1 = Perm::WRITE (ZERO NZCV clobber!).
             self.a.ldr_b_reg(T_EX0, X_PERM_BASE, T3);
             let perm_at = self.emit_flat_perm_branch(true);
 
-            // 3. Direct flat-arena memory write: [X_MEM_BASE, addr_host] (ZERO NZCV clobber!).
+            // 3. Direct flat-arena memory write: [X_MEM_BASE, off_reg] (ZERO NZCV clobber!).
             if let Some(vidx) = fp_src_idx {
-                Self::emit_store_from_fp(&mut self.a, X_MEM_BASE, addr_host, width, vidx);
+                Self::emit_store_from_fp(&mut self.a, X_MEM_BASE, off_reg, width, vidx);
             } else {
-                Self::emit_store_from_int(&mut self.a, X_MEM_BASE, addr_host, width, val_host);
+                Self::emit_store_from_int(&mut self.a, X_MEM_BASE, off_reg, width, val_host);
             }
             let done_pos = self.a.pos();
 
@@ -3203,21 +3269,22 @@ mod imp {
 
             // 1. Same-4K-page + < FLAT_ARENA_SIZE check (ZERO NZCV clobber; supports 16B, 8B,
             //    4B, and unaligned same-page LDP without cross-page faults):
-            //    T3 = addr >> 12 (reused directly for `perm_table[T3]`)
-            //    ((T3 ^ ((addr + pair_bytes - 1) >> 12)) | (addr >> FLAT_ARENA_SHIFT)) == 0
-            self.a.add_imm(1, T_EX0, addr_host, pair_bytes - 1);
-            self.a.lsr_imm_64(T3, addr_host, 12);
+            //    T3 = off >> 12 (reused directly for `perm_table[T3]`)
+            //    ((T3 ^ ((off + pair_bytes - 1) >> 12)) | (off >> FLAT_ARENA_SHIFT)) == 0
+            let off_reg = self.emit_flat_offset(T_EX1, addr_host, T_EX0);
+            self.a.add_imm(1, T_EX0, off_reg, pair_bytes - 1);
+            self.a.lsr_imm_64(T3, off_reg, 12);
             self.a.eor_reg_lsr(1, T_EX0, T3, T_EX0, 12);
             self.a
-                .orr_reg_lsr(1, T_EX0, T_EX0, addr_host, FLAT_ARENA_SHIFT);
+                .orr_reg_lsr(1, T_EX0, T_EX0, off_reg, FLAT_ARENA_SHIFT);
             let bounds_at = self.a.cbnz_placeholder(1, T_EX0);
 
             // 2. Live 4 KiB page permission check: bit 0 = Perm::READ (ZERO NZCV clobber!).
             self.a.ldr_b_reg(T_EX0, X_PERM_BASE, T3);
             let perm_at = self.emit_flat_perm_branch(false);
 
-            // 3. Direct flat-arena LDP from [X_MEM_BASE + addr_host] (ZERO NZCV clobber!).
-            self.a.add_reg(1, T2, X_MEM_BASE, addr_host);
+            // 3. Direct flat-arena LDP from [X_MEM_BASE + off_reg] (ZERO NZCV clobber!).
+            self.a.add_reg(1, T2, X_MEM_BASE, off_reg);
             let r1 = self.dst_reg(dst1, T0);
             let r2 = self.dst_reg(dst2, T1);
             debug_assert!(r1 != r2 && r1 != T2 && r2 != T2);
@@ -3288,20 +3355,21 @@ mod imp {
                 let _ = self.ensure_loaded(src2);
             }
 
-            // 1. Same-4K-page + < FLAT_ARENA_SIZE check (ZERO NZCV clobber; reuses `T3 = addr >> 12`).
-            self.a.add_imm(1, T_EX0, addr_host, pair_bytes - 1);
-            self.a.lsr_imm_64(T3, addr_host, 12);
+            // 1. Same-4K-page + < FLAT_ARENA_SIZE check (ZERO NZCV clobber; reuses `T3 = off >> 12`).
+            let off_reg = self.emit_flat_offset(T_EX1, addr_host, T_EX0);
+            self.a.add_imm(1, T_EX0, off_reg, pair_bytes - 1);
+            self.a.lsr_imm_64(T3, off_reg, 12);
             self.a.eor_reg_lsr(1, T_EX0, T3, T_EX0, 12);
             self.a
-                .orr_reg_lsr(1, T_EX0, T_EX0, addr_host, FLAT_ARENA_SHIFT);
+                .orr_reg_lsr(1, T_EX0, T_EX0, off_reg, FLAT_ARENA_SHIFT);
             let bounds_at = self.a.cbnz_placeholder(1, T_EX0);
 
             // 2. Live 4 KiB page permission check: bit 1 = Perm::WRITE (ZERO NZCV clobber!).
             self.a.ldr_b_reg(T_EX0, X_PERM_BASE, T3);
             let perm_at = self.emit_flat_perm_branch(true);
 
-            // 3. Direct flat-arena STP to [X_MEM_BASE + addr_host] (ZERO NZCV clobber!).
-            self.a.add_reg(1, T2, X_MEM_BASE, addr_host);
+            // 3. Direct flat-arena STP to [X_MEM_BASE + off_reg] (ZERO NZCV clobber!).
+            self.a.add_reg(1, T2, X_MEM_BASE, off_reg);
             let r1 = self.read_reg(src1, T0);
             let r2 = self.read_reg(src2, T1);
             match width {
@@ -3339,10 +3407,11 @@ mod imp {
         fn emit_atomic_prepare(&mut self, addr_host: u32, width: Width) {
             let save_nzcv = self.nzcv_live_at_cur();
 
-            // 1. Natural alignment + < FLAT_ARENA_SIZE check (ZERO NZCV clobber!).
-            //    Compute `T3 = addr >> 12` in parallel for `ldrb [X_PERM_BASE, T3]`.
-            self.a.lsr_imm_64(T3, addr_host, 12);
-            let j_slow_bounds = self.emit_flat_bounds_align_check(addr_host, width);
+            // 1. Translate EA -> arena offset + natural alignment + < FLAT_ARENA_SIZE check (ZERO NZCV clobber!).
+            //    Compute `T3 = off >> 12` in parallel for `ldrb [X_PERM_BASE, T3]`.
+            let off_reg = self.emit_flat_offset(T_EX1, addr_host, T_EX0);
+            self.a.lsr_imm_64(T3, off_reg, 12);
+            let j_slow_bounds = self.emit_flat_bounds_align_check(off_reg, width);
 
             // 2. Live perm check: atomics require BOTH READ (bit 0) AND WRITE (bit 1).
             //    `slow_pos` sits right after `j_ready` (~4 insns away), so `tbz` is always in range.
@@ -3350,8 +3419,8 @@ mod imp {
             let j_slow_perm_r = self.a.tbz_placeholder(T_EX0, 0);
             let j_slow_perm_w = self.a.tbz_placeholder(T_EX0, 1);
 
-            // 3. Fast-path hit: direct flat-arena aligned host pointer T2 = X_MEM_BASE + addr_host.
-            self.a.add_reg(1, T2, X_MEM_BASE, addr_host);
+            // 3. Fast-path hit: direct flat-arena aligned host pointer T2 = X_MEM_BASE + off_reg.
+            self.a.add_reg(1, T2, X_MEM_BASE, off_reg);
             let j_fast_ready = self.a.b_placeholder();
 
             // Slow / fallback path (sparse >= FLAT_ARENA_SIZE, Win64 flat_arena_size == 0,
@@ -3383,10 +3452,12 @@ mod imp {
                 Width::W128 => unreachable!(),
             };
 
-            // If flat-arena is active (`X_MEM_BASE != 0`) AND `addr < FLAT_ARENA_SIZE`, we only
-            // reached here because `perm_table` denied RW: fault immediately without touching L1 TLB!
+            // If flat-arena is active (`X_MEM_BASE != 0`) AND `addr` lies inside
+            // `[flat_guest_base, flat_guest_base + FLAT_ARENA_SIZE)`, we only reached here
+            // because `perm_table` denied RW: fault immediately without touching L1 TLB!
             let j_no_flat = self.a.cbz_placeholder(1, X_MEM_BASE);
-            self.a.lsr_imm_64(T_EX0, addr_host, FLAT_ARENA_SHIFT);
+            let flat_chk = self.emit_flat_offset(T_EX0, addr_host, T_EX1);
+            self.a.lsr_imm_64(T_EX0, flat_chk, FLAT_ARENA_SHIFT);
             let j_flat_perm_fault = self.a.cbz_placeholder(1, T_EX0);
 
             let retry_pos = self.a.pos();
@@ -5303,12 +5374,19 @@ mod imp {
                             self.a.str_x(T_EX0, X_SP, 40);
                         }
 
-                        // Flat-arena active (`X_MEM_BASE != 0`) AND `addr < FLAT_ARENA_SIZE`:
+                        // Flat-arena active (`X_MEM_BASE != 0`) AND `addr` inside `[flat_guest_base, +FLAT_ARENA_SIZE)`:
                         // go straight to `mem_read_slow` (handles unaligned, cross-page, and live perm faults).
-                        // For sparse addresses `>= FLAT_ARENA_SIZE` (e.g. Win64 high stack/TEB/DLLs) or
+                        // For sparse addresses outside the flat window (e.g. Win64 high stack/TEB or low < base) or
                         // when flat-arena is disabled (`X_MEM_BASE == 0`), use the fast L1 TLB probe first.
                         let j_no_flat = self.a.cbz_placeholder(1, X_MEM_BASE);
-                        self.a.lsr_imm_64(T_EX0, addr_host, FLAT_ARENA_SHIFT);
+                        let flat_chk = Self::emit_flat_offset_asm(
+                            &mut self.a,
+                            self.flat_guest_base,
+                            T_EX0,
+                            addr_host,
+                            T_EX1,
+                        );
+                        self.a.lsr_imm_64(T_EX0, flat_chk, FLAT_ARENA_SHIFT);
                         let j_flat_helper = self.a.cbz_placeholder(1, T_EX0);
                         let tlb_entry_pos = self.a.pos();
                         self.a.patch_cond_or_cb(j_no_flat, tlb_entry_pos);
@@ -5486,11 +5564,18 @@ mod imp {
                             self.a.str_x(T_EX0, X_SP, 40);
                         }
 
-                        // Flat-arena active (`X_MEM_BASE != 0`) AND `addr < FLAT_ARENA_SIZE`:
+                        // Flat-arena active (`X_MEM_BASE != 0`) AND `addr` inside `[flat_guest_base, +FLAT_ARENA_SIZE)`:
                         // go straight to `mem_write_slow` (unaligned, cross-page, perm/guard/SMC faults).
-                        // Sparse addresses `>= FLAT_ARENA_SIZE` (e.g. Win64 high stack) use the L1 TLB probe.
+                        // Sparse addresses outside the flat window (e.g. Win64 high stack) use the L1 TLB probe.
                         let j_no_flat = self.a.cbz_placeholder(1, X_MEM_BASE);
-                        self.a.lsr_imm_64(T_EX0, addr_host, FLAT_ARENA_SHIFT);
+                        let flat_chk = Self::emit_flat_offset_asm(
+                            &mut self.a,
+                            self.flat_guest_base,
+                            T_EX0,
+                            addr_host,
+                            T_EX1,
+                        );
+                        self.a.lsr_imm_64(T_EX0, flat_chk, FLAT_ARENA_SHIFT);
                         let j_flat_helper = self.a.cbz_placeholder(1, T_EX0);
                         let tlb_entry_pos = self.a.pos();
                         self.a.patch_cond_or_cb(j_no_flat, tlb_entry_pos);
@@ -5667,9 +5752,20 @@ mod imp {
                             self.a.str_x(T_EX0, X_SP, 40);
                         }
 
-                        let j_flat_helper = self.a.cbnz_placeholder(1, X_MEM_BASE);
+                        let j_no_flat = self.a.cbz_placeholder(1, X_MEM_BASE);
+                        let flat_chk = Self::emit_flat_offset_asm(
+                            &mut self.a,
+                            self.flat_guest_base,
+                            T_EX0,
+                            addr_host,
+                            T_EX1,
+                        );
+                        self.a.lsr_imm_64(T_EX0, flat_chk, FLAT_ARENA_SHIFT);
+                        let j_flat_helper = self.a.cbz_placeholder(1, T_EX0);
+                        let tlb_entry_pos = self.a.pos();
+                        self.a.patch_cond_or_cb(j_no_flat, tlb_entry_pos);
 
-                        // Non-flat-arena fallback (`X_MEM_BASE == 0`): L1 TLB probe.
+                        // Sparse / non-flat-arena fallback: L1 TLB probe.
                         self.a.and_imm_4095(1, T1, addr_host);
                         self.a.cmp_imm(0, T1, page_limit);
                         let j_cross = self.a.b_cond_placeholder(Cond::Hi as u32);
@@ -5852,9 +5948,20 @@ mod imp {
                             self.a.str_x(T_EX0, X_SP, 40);
                         }
 
-                        let j_flat_helper = self.a.cbnz_placeholder(1, X_MEM_BASE);
+                        let j_no_flat = self.a.cbz_placeholder(1, X_MEM_BASE);
+                        let flat_chk = Self::emit_flat_offset_asm(
+                            &mut self.a,
+                            self.flat_guest_base,
+                            T_EX0,
+                            addr_host,
+                            T_EX1,
+                        );
+                        self.a.lsr_imm_64(T_EX0, flat_chk, FLAT_ARENA_SHIFT);
+                        let j_flat_helper = self.a.cbz_placeholder(1, T_EX0);
+                        let tlb_entry_pos = self.a.pos();
+                        self.a.patch_cond_or_cb(j_no_flat, tlb_entry_pos);
 
-                        // Non-flat-arena fallback (`X_MEM_BASE == 0`): L1 TLB probe.
+                        // Sparse / non-flat-arena fallback: L1 TLB probe.
                         self.a.and_imm_4095(1, T1, addr_host);
                         self.a.cmp_imm(0, T1, page_limit);
                         let j_cross = self.a.b_cond_placeholder(Cond::Hi as u32);
@@ -6000,20 +6107,34 @@ mod imp {
         stats_ptr: *const BclHleStats,
     ) -> u32;
 
-    /// Emit a native trampoline for a registered standard `.NET BCL` HLE method at `guest_pc`.
-    /// On handled (`w0 != 0`), chains directly to `frame.pc` (`ret_pc` stored by
-    /// `bcl_hle_jit_trampoline`: `gpr[30]` on ARM64, popped `[RSP]` on Win64X64 with
-    /// `gpr[4] += 8` already reloaded) via `X_DISP` with zero JIT exit.
-    /// On fail-closed fallback (`w0 == 0`), exits with `JIT_EXIT_HLE_FALLBACK` and `pc = guest_pc`
-    /// so the real guest entry block runs verbatim.
+    /// Emit a slim native trampoline for a registered standard `.NET BCL` HLE method at `guest_pc`.
+    ///
+    /// Slim AAPCS64 register discipline:
+    /// - Callee-saved pinned guest regs (`X_PIN_19`/`X28`, `X_PIN_20`/`X24`, `X_PIN_LR`/`X26`,
+    ///   `X_PIN_SP`/`X21`) are preserved automatically across `BLR` and are NEVER read/written by
+    ///   `bcl_hle`, eliminating 3 pair spills/reloads on every HLE call!
+    /// - Only caller-saved pinned regs `gpr[0..=4]` (`X4..X8`) plus host `x30` are synced around
+    ///   `BLR`; canonical guest `frame.nzcv` is left untouched across all paths.
+    /// - On ARM64 (`abi == 0`), chains directly to callee-saved `X_PIN_LR` without loading `frame.pc`.
+    /// - On Win64X64 (`abi == 1`), loads popped `[RSP]` from `frame.pc` (`gpr[4]` already reloaded).
+    /// - On fail-closed fallback (`w0 == 0`), executes a patchable `NOP` (patched to
+    ///   `B real_guest_entry` via `compile_hle_fallback_target`), falling through to
+    ///   `JIT_EXIT_HLE_FALLBACK` only before the fallback block is compiled.
+    ///
+    /// Returns `(words, fallback_patch_word_idx)`.
     fn emit_bcl_hle_stub(
         guest_pc: u64,
         packed_entry: u64,
         stats_addr: u64,
         fn_addr: u64,
-    ) -> Vec<u32> {
+    ) -> (Vec<u32>, usize) {
+        let is_win64 = ((packed_entry >> 6) & 0x03) == 1;
         let mut a = Asm::new();
-        a.mrs_nzcv(T_EX0);
+
+        // Note: Canonical guest NZCV lives in `[X_FRAME, OFF_NZCV]` across all block
+        // boundaries (caller exits clobber host PSTATE.NZCV via `cmp X_RET, X_BUD`, and
+        // any callee/return block with `reads_nzcv` reloads `[X_FRAME, OFF_NZCV]` in its
+        // prologue). Leaving `OFF_NZCV` untouched preserves exact guest flags on all paths.
 
         // Budget check.
         a.cmp_reg(1, X_RET, X_BUD);
@@ -6024,79 +6145,76 @@ mod imp {
         a.ldr_w(T0, T0, 0);
         let j_safe = a.cbnz_placeholder(0, T0);
 
-        // Invoke pure-Rust C-ABI HLE dispatcher preserving trampoline X30, guest NZCV, and pinned regs.
-        emit_store_pinned_all(&mut a);
+        // Invoke pure-Rust C-ABI HLE dispatcher syncing ONLY caller-saved pinned gpr[0..=4]
+        // plus host X30. AAPCS64 preserves callee-saved X19..X28 automatically!
+        emit_store_pinned_caller_saved(&mut a);
         a.str_x(30, X_SP, 32);
-        a.str_x(T_EX0, X_SP, 40);
         a.mov_imm64(0, packed_entry);
         a.mov_reg(1, 1, X_FRAME);
         a.mov_imm64(2, stats_addr);
         a.mov_imm64(T0, fn_addr);
         a.blr(T0);
-        a.ldr_x(T_EX0, X_SP, 40);
         a.ldr_x(30, X_SP, 32);
         emit_reload_pinned_caller_saved(&mut a);
-        a.ldp_x(X_PIN_19, X_PIN_20, X_FRAME, 152);
 
-        // Fall back cleanly to guest entry block if HLE returned 0.
+        // Fall back cleanly to the real guest entry block if HLE returned 0.
         let j_fallback = a.cbz_placeholder(0, 0);
 
-        // Handled: `bcl_hle_jit_trampoline` wrote `ret_pc` into `frame.pc` (`gpr[30]` on ARM64,
-        // popped `[RSP]` on Win64X64 with `gpr[4]` already reloaded above); retire 1 instruction.
-        a.ldr_x(T3, X_FRAME, OFF_PC);
+        // Handled: ARM64 returns to callee-saved `X_PIN_LR` directly (0 memory loads);
+        // Win64X64 reads popped `[RSP]` written into `frame.pc` by `bcl_hle_jit_trampoline`.
+        let ret_reg = if is_win64 {
+            a.ldr_x(T3, X_FRAME, OFF_PC);
+            T3
+        } else {
+            X_PIN_LR
+        };
         a.add_imm(1, X_RET, X_RET, 1);
 
-        // Inline lock-free dispatch lookup for LR (`sentinel_ret_pc` is absent from `X_DISP`).
-        a.emit_dispatch_index(T0, T3);
+        // Inline lock-free dispatch lookup for `ret_reg` (`sentinel_ret_pc` is absent from `X_DISP`).
+        a.emit_dispatch_index(T0, ret_reg);
         a.ldr_x_reg_lsl3(T1, X_DISP, T0);
         let j_miss_null = a.cbz_placeholder(1, T1);
         a.ldur_x(T2, T1, -8);
-        a.cmp_reg(1, T2, T3);
+        a.cmp_reg(1, T2, ret_reg);
         let j_miss_tag = a.b_cond_placeholder(Cond::Ne as u32);
-        a.msr_nzcv(T_EX0);
         a.br(T1);
 
         let miss_pos = a.pos();
         a.patch_cond_or_cb(j_miss_null, miss_pos);
         a.patch_cond_or_cb(j_miss_tag, miss_pos);
-        a.str_x(T3, X_FRAME, OFF_PC);
-        a.str_w(T_EX0, X_FRAME, OFF_NZCV);
+        a.str_x(ret_reg, X_FRAME, OFF_PC);
         a.mov_imm32(T0, JIT_EXIT_DISPATCH);
         a.str_w(T0, X_FRAME, OFF_EXIT_CODE);
-        a.msr_nzcv(T_EX0);
         a.ret();
 
         let fb_pos = a.pos();
         a.patch_cond_or_cb(j_fallback, fb_pos);
+        // Patchable direct branch to compiled real guest entry block (bypasses JIT_EXIT_HLE_FALLBACK).
+        let fb_patch_idx = a.pos();
+        a.nop();
         a.mov_imm64(T3, guest_pc);
         a.str_x(T3, X_FRAME, OFF_PC);
-        a.str_w(T_EX0, X_FRAME, OFF_NZCV);
         a.mov_imm32(T0, JIT_EXIT_HLE_FALLBACK);
         a.str_w(T0, X_FRAME, OFF_EXIT_CODE);
-        a.msr_nzcv(T_EX0);
         a.ret();
 
         let bud_pos = a.pos();
         a.patch_cond_or_cb(j_bud, bud_pos);
         a.mov_imm64(T3, guest_pc);
         a.str_x(T3, X_FRAME, OFF_PC);
-        a.str_w(T_EX0, X_FRAME, OFF_NZCV);
         a.mov_imm32(T0, JIT_EXIT_BUDGET);
         a.str_w(T0, X_FRAME, OFF_EXIT_CODE);
-        a.msr_nzcv(T_EX0);
         a.ret();
 
         let safe_pos = a.pos();
         a.patch_cond_or_cb(j_safe, safe_pos);
         a.mov_imm64(T3, guest_pc);
         a.str_x(T3, X_FRAME, OFF_PC);
-        a.str_w(T_EX0, X_FRAME, OFF_NZCV);
         a.mov_imm32(T0, JIT_EXIT_SAFEPOINT);
         a.str_w(T0, X_FRAME, OFF_EXIT_CODE);
-        a.msr_nzcv(T_EX0);
         a.ret();
 
-        a.code
+        (a.code, fb_patch_idx)
     }
 
     /// Emit a native trampoline for a hot POSIX leaf stub that invokes `fn_addr(kind, frame)`
@@ -6282,11 +6400,11 @@ mod imp {
         a.code
     }
 
-    fn compile_block_diagnose(block: &IrBlock) -> String {
+    fn compile_block_diagnose(block: &IrBlock, flat_guest_base: u64) -> String {
         if let Some(reason) = block_unsupported_reason(block) {
             return reason;
         }
-        let mut c = Compiler::new(block);
+        let mut c = Compiler::new(block, flat_guest_base);
         c.emit_prologue();
         for (idx, &op) in block.ops.iter().enumerate() {
             c.cur_op_idx = idx;
@@ -6308,11 +6426,14 @@ mod imp {
         "unknown".into()
     }
 
-    pub(super) fn compile_block(block: &IrBlock) -> Option<CompiledBlock> {
+    pub(super) fn compile_block_with_base(
+        block: &IrBlock,
+        flat_guest_base: u64,
+    ) -> Option<CompiledBlock> {
         if !block_is_supported(block) {
             return None;
         }
-        let mut c = Compiler::new(block);
+        let mut c = Compiler::new(block, flat_guest_base);
         c.emit_prologue();
         for (idx, &op) in block.ops.iter().enumerate() {
             c.cur_op_idx = idx;
@@ -6333,6 +6454,11 @@ mod imp {
             words: c.a.code,
             direct_exits: c.direct_exits,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn compile_block(block: &IrBlock) -> Option<CompiledBlock> {
+        compile_block_with_base(block, 0)
     }
 
     // -----------------------------------------------------------------------
@@ -6444,6 +6570,9 @@ mod imp {
         pending_links: HashMap<u64, Vec<*mut u32>, FxBuildHasher>,
         pinned_stubs: HashMap<u64, FastLeafStubKind, FxBuildHasher>,
         pinned_dispatch: HashSet<usize, FxBuildHasher>,
+        hle_fallback_sites: HashMap<u64, *mut u32, FxBuildHasher>,
+        hle_fallback_blocks: HashMap<u64, CompiledEntry, FxBuildHasher>,
+        hle_fallback_failed: HashSet<u64, FxBuildHasher>,
         hle_stats_keepalive: Vec<Arc<BclHleStats>>,
         stats: JitStats,
     }
@@ -6453,6 +6582,7 @@ mod imp {
     pub struct SharedJitCache {
         inner: Mutex<JitCacheInner>,
         enter_fn: JitEnterFn,
+        flat_guest_base: u64,
         entries: AtomicU64,
         dispatch: Box<[AtomicPtr<u8>; DISPATCH_ENTRIES]>,
         epoch: AtomicU64,
@@ -6472,8 +6602,18 @@ mod imp {
         }
 
         pub fn new() -> Self {
+            Self::with_flat_guest_base(0)
+        }
+
+        /// Construct a `SharedJitCache` configured for a flat arena rooted at `flat_guest_base`
+        /// (`0` for ARM64 zero-overhead fast paths, `0x1_0000_0000` for Win64X64 high-address window).
+        pub fn with_flat_guest_base(flat_guest_base: u64) -> Self {
+            debug_assert!(
+                (flat_guest_base & PAGE_MASK) == 0,
+                "flat_guest_base must be 4 KiB aligned"
+            );
             let mut tramp_buf = CodeBuffer::with_slab_size(4096);
-            let tramp_words = emit_trampoline();
+            let tramp_words = emit_trampoline(flat_guest_base);
             let tramp_ptr = tramp_buf
                 .emit_raw_words(&tramp_words)
                 .expect("JIT trampoline mmap failed");
@@ -6497,10 +6637,14 @@ mod imp {
                     pending_links: HashMap::with_hasher(FxBuildHasher),
                     pinned_stubs: HashMap::with_hasher(FxBuildHasher),
                     pinned_dispatch: HashSet::with_hasher(FxBuildHasher),
+                    hle_fallback_sites: HashMap::with_hasher(FxBuildHasher),
+                    hle_fallback_blocks: HashMap::with_hasher(FxBuildHasher),
+                    hle_fallback_failed: HashSet::with_hasher(FxBuildHasher),
                     hle_stats_keepalive: Vec::new(),
                     stats: JitStats::default(),
                 }),
                 enter_fn,
+                flat_guest_base,
                 entries: AtomicU64::new(0),
                 dispatch,
                 epoch: AtomicU64::new(0),
@@ -6510,6 +6654,11 @@ mod imp {
                     None
                 },
             }
+        }
+
+        #[inline]
+        pub fn flat_guest_base(&self) -> u64 {
+            self.flat_guest_base
         }
 
         #[inline]
@@ -6559,13 +6708,13 @@ mod imp {
                 return None;
             }
 
-            let compiled = match compile_block(block) {
+            let compiled = match compile_block_with_base(block, self.flat_guest_base) {
                 Some(c) => c,
                 None => {
                     guard.failed.insert(pc);
                     guard.stats.blocks_failed += 1;
                     if let Some(ref a) = self.exit_audit {
-                        let reason = compile_block_diagnose(block);
+                        let reason = compile_block_diagnose(block, self.flat_guest_base);
                         let mut m = a.maps.lock().unwrap_or_else(|e| e.into_inner());
                         *m.fail_reason_hist.entry(reason.clone()).or_insert(0) += 1;
                         m.fail_reasons.insert(pc, reason);
@@ -6738,7 +6887,8 @@ mod imp {
             }
             let stats_addr = Arc::as_ptr(&stats) as usize as u64;
             let fn_addr = fn_ptr as usize as u64;
-            let words = emit_bcl_hle_stub(guest_pc, packed_entry, stats_addr, fn_addr);
+            let (words, fb_patch_idx) =
+                emit_bcl_hle_stub(guest_pc, packed_entry, stats_addr, fn_addr);
             let kind = FastLeafStubKind::BclHle {
                 packed_entry,
                 stats_addr,
@@ -6753,6 +6903,13 @@ mod imp {
             {
                 guard.hle_stats_keepalive.push(stats);
             }
+            // If the real guest block at `guest_pc` was already compiled before this HLE
+            // registration, retain it as the direct fallback target!
+            if !guard.pinned_stubs.contains_key(&guest_pc) {
+                if let Some(prev_real) = guard.blocks.remove(&guest_pc) {
+                    guard.hle_fallback_blocks.insert(guest_pc, prev_real);
+                }
+            }
             let idx = dispatch_index(guest_pc);
             let slot_owned_by_other = guard
                 .pinned_stubs
@@ -6765,9 +6922,27 @@ mod imp {
             };
             guard.failed.remove(&guest_pc);
 
+            let fb_branch_ptr = unsafe { (entry_ptr as *mut u32).add(fb_patch_idx) };
+            guard.hle_fallback_sites.insert(guest_pc, fb_branch_ptr);
+            if let Some(fb_ptr) = guard.hle_fallback_blocks.get(&guest_pc).map(|e| e.entry_ptr) {
+                if guard.codebuf.patch_branch(fb_branch_ptr, fb_ptr) {
+                    guard.stats.patched_links += 1;
+                }
+            }
+
             // Re-patch any already-compiled blocks whose direct branch targeted `guest_pc`.
             let mut caller_sites: Vec<*mut u32> = Vec::new();
             for (&pc, entry) in guard.blocks.iter() {
+                if pc == guest_pc {
+                    continue;
+                }
+                for &(bp, tgt) in &entry.direct_sites {
+                    if tgt == guest_pc {
+                        caller_sites.push(bp);
+                    }
+                }
+            }
+            for (&pc, entry) in guard.hle_fallback_blocks.iter() {
                 if pc == guest_pc {
                     continue;
                 }
@@ -6807,6 +6982,68 @@ mod imp {
             true
         }
 
+        /// Compile the real guest entry block for a registered BCL HLE address `block.start_pc`
+        /// and patch the HLE stub's `FallbackToGuest` site directly to it (`B real_guest_entry`),
+        /// eliminating the `JIT_EXIT_HLE_FALLBACK` interpreter roundtrip on all subsequent fallbacks.
+        pub fn compile_hle_fallback_target(&self, block: &IrBlock) -> Option<*const u8> {
+            let pc = block.start_pc;
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let &fb_branch_ptr = guard.hle_fallback_sites.get(&pc)?;
+            if let Some(existing) = guard.hle_fallback_blocks.get(&pc) {
+                return Some(existing.entry_ptr);
+            }
+            if guard.hle_fallback_failed.contains(&pc) {
+                return None;
+            }
+            let compiled = match compile_block_with_base(block, self.flat_guest_base) {
+                Some(c) => c,
+                None => {
+                    guard.hle_fallback_failed.insert(pc);
+                    guard.stats.blocks_failed += 1;
+                    return None;
+                }
+            };
+            let epoch = self.epoch.load(Ordering::Relaxed);
+            let entry_ptr = match guard.codebuf.emit_block(epoch, pc, &compiled.words) {
+                Ok(p) => p,
+                Err(_) => {
+                    guard.hle_fallback_failed.insert(pc);
+                    guard.stats.blocks_failed += 1;
+                    return None;
+                }
+            };
+            let mut direct_sites = Vec::with_capacity(compiled.direct_exits.len());
+            for exit in compiled.direct_exits {
+                let branch_ptr = unsafe { (entry_ptr as *mut u32).add(exit.word_idx) };
+                direct_sites.push((branch_ptr, exit.target_pc));
+                if let Some(target_entry) = guard.blocks.get(&exit.target_pc) {
+                    if guard.codebuf.patch_branch(branch_ptr, target_entry.entry_ptr) {
+                        guard.stats.patched_links += 1;
+                    }
+                } else {
+                    guard
+                        .pending_links
+                        .entry(exit.target_pc)
+                        .or_default()
+                        .push(branch_ptr);
+                }
+            }
+            guard.hle_fallback_blocks.insert(
+                pc,
+                CompiledEntry {
+                    start_pc: block.start_pc,
+                    end_pc: block.end_pc,
+                    entry_ptr,
+                    direct_sites,
+                },
+            );
+            guard.stats.blocks_compiled += 1;
+            if guard.codebuf.patch_branch(fb_branch_ptr, entry_ptr) {
+                guard.stats.patched_links += 1;
+            }
+            Some(entry_ptr)
+        }
+
         pub fn invalidate_all(&self) {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for slot in self.dispatch.iter() {
@@ -6817,11 +7054,20 @@ mod imp {
                     guard.codebuf.unpatch_branch(bp);
                 }
             }
-            guard.stats.blocks_invalidated += guard.blocks.len() as u64;
+            for (_, entry) in guard.hle_fallback_blocks.iter() {
+                for &(bp, _) in &entry.direct_sites {
+                    guard.codebuf.unpatch_branch(bp);
+                }
+            }
+            guard.stats.blocks_invalidated +=
+                (guard.blocks.len() + guard.hle_fallback_blocks.len()) as u64;
             guard.blocks.clear();
             guard.failed.clear();
             guard.pending_links.clear();
             guard.pinned_dispatch.clear();
+            guard.hle_fallback_sites.clear();
+            guard.hle_fallback_blocks.clear();
+            guard.hle_fallback_failed.clear();
             guard.codebuf.retire_all();
             self.epoch.fetch_add(1, Ordering::Release);
 
@@ -6830,19 +7076,35 @@ mod imp {
                 guard.pinned_stubs.iter().map(|(&pc, &k)| (pc, k)).collect();
             guard.pinned_stubs.clear();
             for (stub_pc, kind) in pinned {
-                let words = match kind {
-                    FastLeafStubKind::PthreadGetSpecific => emit_fast_leaf_tls_stub(stub_pc, true),
-                    FastLeafStubKind::PthreadSelf => emit_fast_leaf_tls_stub(stub_pc, false),
-                    FastLeafStubKind::HostCall { kind, fn_addr } => {
-                        emit_fast_host_stub(stub_pc, kind, fn_addr)
+                match kind {
+                    FastLeafStubKind::PthreadGetSpecific => {
+                        let words = emit_fast_leaf_tls_stub(stub_pc, true);
+                        self.install_fast_leaf_stub_locked(&mut guard, stub_pc, kind, &words);
+                    }
+                    FastLeafStubKind::PthreadSelf => {
+                        let words = emit_fast_leaf_tls_stub(stub_pc, false);
+                        self.install_fast_leaf_stub_locked(&mut guard, stub_pc, kind, &words);
+                    }
+                    FastLeafStubKind::HostCall { kind: k, fn_addr } => {
+                        let words = emit_fast_host_stub(stub_pc, k, fn_addr);
+                        self.install_fast_leaf_stub_locked(&mut guard, stub_pc, kind, &words);
                     }
                     FastLeafStubKind::BclHle {
                         packed_entry,
                         stats_addr,
                         fn_addr,
-                    } => emit_bcl_hle_stub(stub_pc, packed_entry, stats_addr, fn_addr),
-                };
-                self.install_fast_leaf_stub_locked(&mut guard, stub_pc, kind, &words);
+                    } => {
+                        let (words, fb_patch_idx) =
+                            emit_bcl_hle_stub(stub_pc, packed_entry, stats_addr, fn_addr);
+                        if self.install_fast_leaf_stub_locked(&mut guard, stub_pc, kind, &words) {
+                            if let Some(entry) = guard.blocks.get(&stub_pc) {
+                                let fb_bp =
+                                    unsafe { (entry.entry_ptr as *mut u32).add(fb_patch_idx) };
+                                guard.hle_fallback_sites.insert(stub_pc, fb_bp);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -6861,7 +7123,14 @@ mod imp {
                     removed_pcs.insert(pc);
                 }
             }
-            if removed_pcs.is_empty() {
+            let mut removed_fb_pcs = HashSet::with_hasher(FxBuildHasher);
+            for (&pc, entry) in guard.hle_fallback_blocks.iter() {
+                if entry.start_pc < end && entry.end_pc > start {
+                    removed_fb_pcs.insert(pc);
+                }
+            }
+            guard.hle_fallback_failed.retain(|&pc| !(pc >= start && pc < end));
+            if removed_pcs.is_empty() && removed_fb_pcs.is_empty() {
                 guard.failed.retain(|&pc| !(pc >= start && pc < end));
                 return;
             }
@@ -6872,6 +7141,12 @@ mod imp {
                 }
                 guard.blocks.remove(&pc);
             }
+            for &fb_pc in &removed_fb_pcs {
+                if let Some(&bp) = guard.hle_fallback_sites.get(&fb_pc) {
+                    guard.codebuf.unpatch_branch(bp);
+                }
+                guard.hle_fallback_blocks.remove(&fb_pc);
+            }
             // Unpatch any surviving block edge targeting an invalidated block.
             for (_, entry) in guard.blocks.iter() {
                 for &(bp, tgt) in &entry.direct_sites {
@@ -6880,9 +7155,17 @@ mod imp {
                     }
                 }
             }
+            for (_, entry) in guard.hle_fallback_blocks.iter() {
+                for &(bp, tgt) in &entry.direct_sites {
+                    if removed_pcs.contains(&tgt) {
+                        guard.codebuf.unpatch_branch(bp);
+                    }
+                }
+            }
             guard.pending_links.retain(|tgt, _| !removed_pcs.contains(tgt));
             guard.failed.retain(|&pc| !(pc >= start && pc < end));
-            guard.stats.blocks_invalidated += removed_pcs.len() as u64;
+            guard.stats.blocks_invalidated +=
+                (removed_pcs.len() + removed_fb_pcs.len()) as u64;
             self.epoch.fetch_add(1, Ordering::Release);
         }
 
@@ -7205,6 +7488,7 @@ mod imp {
             flat_mem_base: flat_arena.0,
             flat_perm_base: flat_arena.1,
             flat_arena_size: flat_arena.2,
+            flat_guest_base: 0,
             hle_sparse_read: None,
             hle_sparse_ctx: std::ptr::null(),
         };
@@ -7381,6 +7665,7 @@ pub struct JitCpuFrame {
     pub flat_mem_base: *mut u8,
     pub flat_perm_base: *const u8,
     pub flat_arena_size: u64,
+    pub flat_guest_base: u64,
     pub hle_sparse_read: Option<crate::ir::bcl_hle::SparseReadFn>,
     pub hle_sparse_ctx: *const std::ffi::c_void,
 }
@@ -7425,6 +7710,7 @@ impl JitCpuFrame {
             flat_mem_base: std::ptr::null_mut(),
             flat_perm_base: std::ptr::null(),
             flat_arena_size: 0,
+            flat_guest_base: 0,
             hle_sparse_read: None,
             hle_sparse_ctx: std::ptr::null(),
         }
@@ -7467,6 +7753,16 @@ impl SharedJitCache {
     #[inline]
     pub fn new() -> Self {
         Self
+    }
+
+    #[inline]
+    pub fn with_flat_guest_base(_flat_guest_base: u64) -> Self {
+        Self
+    }
+
+    #[inline]
+    pub fn flat_guest_base(&self) -> u64 {
+        0
     }
 
     #[inline]
@@ -7516,6 +7812,11 @@ impl SharedJitCache {
         _fn_ptr: BclHleStubFn,
     ) -> bool {
         false
+    }
+
+    #[inline]
+    pub fn compile_hle_fallback_target(&self, _block: &IrBlock) -> Option<*const u8> {
+        None
     }
 
     #[inline]
@@ -11601,5 +11902,438 @@ mod tests {
         assert_eq!(out_f.fault_addr, RO_PAGE);
         assert_eq!(cpu_f.gpr[19], 0x1111_2222_3333_4445);
         assert_eq!(cpu_f.gpr[20], 0x5555_6666_7777_888A);
+    }
+
+    #[test]
+    fn jit_flat_arena_nonzero_guest_base_fast_path_and_mismatch_safety() {
+        use crate::ir::memory::{FlatArena, FLAT_ARENA_SIZE, PROT_R, PROT_W};
+
+        extern "C" fn fail_read_slow(
+            _: *mut std::ffi::c_void,
+            _: u64,
+            _: u32,
+            _: u32,
+            _: *mut u64,
+        ) -> i32 {
+            0
+        }
+        extern "C" fn fail_write_slow(_: *mut std::ffi::c_void, _: u64, _: u32, _: u64) -> i32 {
+            0
+        }
+        extern "C" fn fail_read128_slow(
+            _: *mut std::ffi::c_void,
+            _: u64,
+            _: *mut u128,
+        ) -> i32 {
+            0
+        }
+        extern "C" fn fail_write128_slow(
+            _: *mut std::ffi::c_void,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> i32 {
+            0
+        }
+        extern "C" fn fail_tlb_fill(
+            _: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+            _: u64,
+        ) -> i32 {
+            0
+        }
+        static FAIL_HELPERS: JitHelpers = JitHelpers {
+            mem_read_slow: fail_read_slow,
+            mem_write_slow: fail_write_slow,
+            mem_read_u128_slow: fail_read128_slow,
+            mem_write_u128_slow: fail_write128_slow,
+            tlb_fill_rd: fail_tlb_fill,
+            tlb_fill_wr: fail_tlb_fill,
+        };
+
+        // Verify zero extra instructions when flat_guest_base == 0 vs 1 EOR at 0x1_0000_0000.
+        let probe_blk = IrBlock {
+            start_pc: 0x1_8000_0000,
+            end_pc: 0x1_8000_0008,
+            guest_insns: 2,
+            ops: vec![
+                WireOp::Load {
+                    dst: 1,
+                    addr: 0,
+                    offset: 0,
+                    width: Width::W64,
+                },
+                WireOp::Store {
+                    src: 1,
+                    addr: 0,
+                    offset: 8,
+                    width: Width::W64,
+                },
+            ],
+            term: BlockTerm::Return(30),
+            fault_sites: None,
+        };
+        let c0 = imp::compile_block_with_base(&probe_blk, 0).expect("compile base=0");
+        let c1 = imp::compile_block_with_base(&probe_blk, 0x1_0000_0000).expect("compile base=4G");
+        // Both Load and Store emit 1 extra EOR on fast path + 1 EOR on slow path = +4 words total.
+        assert_eq!(c1.words.len(), c0.words.len() + 4);
+        assert!(
+            !c0.words.iter().any(|&w| (w & 0xFFFF_FC00) == 0xD260_0000),
+            "ARM64 guest_base=0 must emit ZERO EOR #0x1_0000_0000 instructions"
+        );
+
+        for gbase in [0x1_0000_0000u64, 0x1_4000_0000u64] {
+            let arena = FlatArena::with_guest_base(gbase).unwrap();
+            let rw = gbase + 0x1000;
+            let ro = gbase + 0x2000;
+            arena.commit_pages(rw, 0x1000, PROT_R | PROT_W).unwrap();
+            arena.commit_pages(ro, 0x1000, PROT_R).unwrap();
+            arena
+                .write_bytes_force(ro, &0xFEED_FACE_CAFE_BABEu64.to_le_bytes())
+                .unwrap();
+
+            let shared = SharedJitCache::with_flat_guest_base(gbase);
+            assert_eq!(shared.flat_guest_base(), gbase);
+            let pc_ok = gbase + 0x4000;
+            let pc_fault = gbase + 0x5000;
+            let blk_ok = IrBlock {
+                start_pc: pc_ok,
+                end_pc: pc_ok + 32,
+                guest_insns: 8,
+                ops: vec![
+                    WireOp::Store {
+                        src: 1,
+                        addr: 0,
+                        offset: 0,
+                        width: Width::W64,
+                    },
+                    WireOp::Load {
+                        dst: 2,
+                        addr: 0,
+                        offset: 0,
+                        width: Width::W64,
+                    },
+                    WireOp::StorePair {
+                        src1: 1,
+                        src2: 2,
+                        addr: 0,
+                        offset: 16,
+                        width: Width::W64,
+                    },
+                    WireOp::LoadPair {
+                        dst1: 3,
+                        dst2: 4,
+                        addr: 0,
+                        offset: 16,
+                        width: Width::W64,
+                    },
+                    WireOp::AtomicRmw {
+                        kind: AtomicRmwKind::Add,
+                        dst: 5,
+                        value: 6,
+                        addr: 0,
+                        width: Width::W64,
+                    },
+                    WireOp::Load {
+                        dst: 7,
+                        addr: 8, // RO page
+                        offset: 0,
+                        width: Width::W64,
+                    },
+                ],
+                term: BlockTerm::Return(30),
+                fault_sites: None,
+            };
+            let blk_fault = IrBlock {
+                start_pc: pc_fault,
+                end_pc: pc_fault + 4,
+                guest_insns: 1,
+                ops: vec![WireOp::Store {
+                    src: 1,
+                    addr: 0,
+                    offset: 0,
+                    width: Width::W64,
+                }],
+                term: BlockTerm::Return(30),
+                fault_sites: None,
+            };
+            let e_ok = shared.get_or_compile(&blk_ok).unwrap();
+            let e_fault = shared.get_or_compile(&blk_fault).unwrap();
+
+            let mut tlb = imp::JitTlbState::new();
+            let (fmem, fperm, fsz) = arena.flat_arena_ptrs();
+            let mut frame = imp::JitCpuFrame::zeroed();
+            frame.pc = pc_ok;
+            frame.gpr[0] = rw;
+            frame.gpr[1] = 0x1234_5678_9ABC_DEF0;
+            frame.gpr[6] = 0x10;
+            frame.gpr[8] = ro;
+            frame.gpr[30] = RET_PC;
+            frame.flat_mem_base = fmem;
+            frame.flat_perm_base = fperm;
+            frame.flat_arena_size = fsz;
+            frame.flat_guest_base = gbase;
+
+            // FAIL_HELPERS returns 0 on every slow call -> proves 100% inline FlatArena hit!
+            let rc = shared.run_jit_frame_custom(
+                &mut frame,
+                tlb.slots.as_mut_ptr(),
+                (&mut tlb as *mut imp::JitTlbState).cast(),
+                &FAIL_HELPERS,
+                std::ptr::null_mut(),
+                e_ok,
+                RET_PC,
+                (0, 0),
+                1000,
+                None,
+            );
+            assert_eq!(rc, JIT_EXIT_DISPATCH);
+            assert_eq!(frame.pc, RET_PC);
+            assert_eq!(frame.gpr[2], 0x1234_5678_9ABC_DEF0);
+            assert_eq!(frame.gpr[3], 0x1234_5678_9ABC_DEF0);
+            assert_eq!(frame.gpr[4], 0x1234_5678_9ABC_DEF0);
+            assert_eq!(frame.gpr[5], 0x1234_5678_9ABC_DEF0);
+            assert_eq!(frame.gpr[7], 0xFEED_FACE_CAFE_BABE);
+            let mut chk = [0u8; 8];
+            arena.read_bytes(rw, &mut chk).unwrap();
+            assert_eq!(u64::from_le_bytes(chk), 0x1234_5678_9ABC_DF00);
+
+            // RO write, below-base write, above-end write, and mismatched guest_base MUST fault!
+            for (bad_addr, frame_base) in [
+                (ro, gbase),
+                (gbase - 8, gbase),
+                (gbase + FLAT_ARENA_SIZE, gbase),
+                (rw, 0), // mismatched flat_guest_base disables flat fast path!
+            ] {
+                let mut ff = imp::JitCpuFrame::zeroed();
+                ff.pc = pc_fault;
+                ff.gpr[0] = bad_addr;
+                ff.gpr[1] = 0xAA;
+                ff.gpr[30] = RET_PC;
+                ff.flat_mem_base = fmem;
+                ff.flat_perm_base = fperm;
+                ff.flat_arena_size = fsz;
+                ff.flat_guest_base = frame_base;
+                let frc = shared.run_jit_frame_custom(
+                    &mut ff,
+                    tlb.slots.as_mut_ptr(),
+                    (&mut tlb as *mut imp::JitTlbState).cast(),
+                    &FAIL_HELPERS,
+                    std::ptr::null_mut(),
+                    e_fault,
+                    RET_PC,
+                    (0, 0),
+                    100,
+                    None,
+                );
+                assert_eq!(
+                    frc, JIT_EXIT_FAULT,
+                    "expected fault for addr={bad_addr:#x} frame_base={frame_base:#x}"
+                );
+                assert_eq!(ff.fault_addr, bad_addr);
+            }
+        }
+    }
+
+    #[test]
+    fn jit_slim_bcl_hle_stub_and_direct_fallback_chaining() {
+        use crate::ir::bcl_hle::{
+            bcl_hle_jit_trampoline, BclHleEntry, BclHleKind, BclHleStats, BclLayout,
+        };
+
+        let mem = GuestMemory::new();
+        mem.map_region(BASE, 0x2000, Perm::RX).unwrap();
+        mem.map_region(DATA, 0x2000, Perm::RW).unwrap();
+
+        let layout = BclLayout::il2cpp_64();
+        let write_str = |addr: u64, s: &str| {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            mem.write_u32(addr + layout.string_len_off as u64, units.len() as u32)
+                .unwrap();
+            for (i, &u) in units.iter().enumerate() {
+                mem.write_u16(addr + layout.string_chars_off as u64 + (i as u64) * 2, u)
+                    .unwrap();
+            }
+        };
+        let s1 = DATA + 0x40;
+        let s2 = DATA + 0x100;
+        write_str(s1, "Hello");
+        write_str(s2, "Hello");
+
+        let b_caller = BASE;
+        let b_after = BASE + 0x40;
+        let b_callee = BASE + 0x80;
+
+        let caller_blk = IrBlock {
+            start_pc: b_caller,
+            end_pc: b_caller + 16,
+            guest_insns: 4,
+            ops: vec![
+                // Set Z=1, C=1 in NZCV so we verify NZCV survives HLE hit & fallback.
+                WireOp::Subs {
+                    dst: ZERO_REG,
+                    lhs: 19,
+                    rhs: 19,
+                    is_64: true,
+                },
+            ],
+            term: BlockTerm::CallDirect {
+                target: b_callee,
+                ret_pc: b_after,
+                link_reg: 30,
+            },
+            fault_sites: None,
+        };
+        let after_blk = IrBlock {
+            start_pc: b_after,
+            end_pc: b_after + 8,
+            guest_insns: 2,
+            ops: vec![WireOp::Cset {
+                dst: 5,
+                cond: Cond::Eq,
+                is_64: true,
+            }],
+            term: BlockTerm::Return(29),
+            fault_sites: None,
+        };
+        // Real guest callee block: sets x0 = 0x7777 and returns via LR (x30).
+        let callee_blk = IrBlock {
+            start_pc: b_callee,
+            end_pc: b_callee + 8,
+            guest_insns: 2,
+            ops: vec![WireOp::MovImm {
+                dst: 0,
+                imm: 0x7777,
+            }],
+            term: BlockTerm::Return(30),
+            fault_sites: None,
+        };
+
+        let shared = SharedJitCache::new();
+        let hle_stats = Arc::new(BclHleStats::new());
+        let entry = BclHleEntry::new(BclHleKind::StrEqualsOrdinal, layout);
+        assert!(shared.install_bcl_hle_stub(
+            b_callee,
+            entry.pack(),
+            Arc::clone(&hle_stats),
+            bcl_hle_jit_trampoline,
+        ));
+        let e_caller = shared.get_or_compile(&caller_blk).unwrap();
+        let _e_after = shared.get_or_compile(&after_blk).unwrap();
+
+        let (fmem, fperm, fsz) = mem.flat_arena_ptrs();
+        let mem_ctx = (&mem as *const GuestMemory as *mut GuestMemory).cast();
+        let mut tlb = imp::JitTlbState::new();
+
+        let make_frame = |a: u64, b: u64| {
+            let mut f = imp::JitCpuFrame::zeroed();
+            f.pc = b_caller;
+            f.gpr[0] = a;
+            f.gpr[1] = b;
+            f.gpr[19] = 0x1111_2222_3333_4444;
+            f.gpr[20] = 0x5555_6666_7777_8888;
+            f.gpr[29] = RET_PC;
+            f.gpr[31] = DATA + 0x1000;
+            f.flat_mem_base = fmem;
+            f.flat_perm_base = fperm;
+            f.flat_arena_size = fsz;
+            f
+        };
+
+        // 1. Handled HLE hit: chains directly to `b_after` -> `RET_PC`, preserving x19/x20/sp/NZCV!
+        let mut f_hit = make_frame(s1, s2);
+        let rc = shared.run_jit_frame_custom(
+            &mut f_hit,
+            tlb.slots.as_mut_ptr(),
+            (&mut tlb as *mut imp::JitTlbState).cast(),
+            &imp::JIT_HELPERS,
+            mem_ctx,
+            e_caller,
+            RET_PC,
+            (0, 0),
+            1000,
+            None,
+        );
+        assert_eq!(rc, JIT_EXIT_DISPATCH);
+        assert_eq!(f_hit.pc, RET_PC);
+        assert_eq!(f_hit.gpr[0], 1);
+        assert_eq!(f_hit.gpr[5], 1, "NZCV must survive slim HLE hit");
+        assert_eq!(f_hit.gpr[19], 0x1111_2222_3333_4444);
+        assert_eq!(f_hit.gpr[20], 0x5555_6666_7777_8888);
+        assert_eq!(f_hit.gpr[31], DATA + 0x1000);
+        assert_eq!(hle_stats.hits(), 1);
+        assert_eq!(hle_stats.fallbacks(), 0);
+
+        // 2. First fallback (null arg0) BEFORE compiling fallback target -> JIT_EXIT_HLE_FALLBACK.
+        let mut f_fb1 = make_frame(0, s2);
+        let rc_fb1 = shared.run_jit_frame_custom(
+            &mut f_fb1,
+            tlb.slots.as_mut_ptr(),
+            (&mut tlb as *mut imp::JitTlbState).cast(),
+            &imp::JIT_HELPERS,
+            mem_ctx,
+            e_caller,
+            RET_PC,
+            (0, 0),
+            1000,
+            None,
+        );
+        assert_eq!(rc_fb1, JIT_EXIT_HLE_FALLBACK);
+        assert_eq!(f_fb1.pc, b_callee);
+        assert_eq!(f_fb1.gpr[0], 0);
+        assert_eq!(f_fb1.gpr[1], s2);
+        assert_eq!(f_fb1.gpr[19], 0x1111_2222_3333_4444);
+        assert_eq!(f_fb1.gpr[20], 0x5555_6666_7777_8888);
+        assert_eq!(hle_stats.fallbacks(), 1);
+
+        // 3. Compile fallback target -> patches HLE stub directly to `callee_blk` (zero JIT exit on macOS!).
+        assert!(shared.compile_hle_fallback_target(&callee_blk).is_some());
+        let entries_before = shared.stats().entries;
+        let mut f_fb2 = make_frame(0, s2);
+        let rc_fb2 = shared.run_jit_frame_custom(
+            &mut f_fb2,
+            tlb.slots.as_mut_ptr(),
+            (&mut tlb as *mut imp::JitTlbState).cast(),
+            &imp::JIT_HELPERS,
+            mem_ctx,
+            e_caller,
+            RET_PC,
+            (0, 0),
+            1000,
+            None,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(rc_fb2, JIT_EXIT_DISPATCH, "fallback must chain directly to compiled callee");
+            assert_eq!(f_fb2.pc, RET_PC);
+            assert_eq!(f_fb2.gpr[0], 0x7777);
+            assert_eq!(f_fb2.gpr[5], 1, "NZCV must survive direct HLE fallback chain");
+            assert_eq!(f_fb2.gpr[19], 0x1111_2222_3333_4444);
+            assert_eq!(f_fb2.gpr[20], 0x5555_6666_7777_8888);
+            assert_eq!(shared.stats().entries, entries_before + 1);
+            assert_eq!(hle_stats.fallbacks(), 2);
+
+            // 4. `invalidate_range` on `b_callee` must unpatch fallback branch back to NOP!
+            shared.invalidate_range(b_callee, 16);
+            let mut f_fb3 = make_frame(0, s2);
+            let rc_fb3 = shared.run_jit_frame_custom(
+                &mut f_fb3,
+                tlb.slots.as_mut_ptr(),
+                (&mut tlb as *mut imp::JitTlbState).cast(),
+                &imp::JIT_HELPERS,
+                mem_ctx,
+                e_caller,
+                RET_PC,
+                (0, 0),
+                1000,
+                None,
+            );
+            assert_eq!(rc_fb3, JIT_EXIT_HLE_FALLBACK);
+            assert_eq!(f_fb3.pc, b_callee);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (entries_before, rc_fb2);
+        }
     }
 }

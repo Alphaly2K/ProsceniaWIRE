@@ -193,9 +193,9 @@ uint64_t wire_dllhost_register_callback_v2(
  * Standard .NET BCL Native HLE Shim Extension (additive, pure C11)
  *
  * Strictly fail-closed leaf shims for hot standard .NET BCL methods on
- * AArch64 IL2CPP guests. Any null pointer, out-of-bounds index/count,
- * unsupported comparison option, non-ASCII / collation-sensitive culture
- * input, or unmapped/unreadable guest page falls back verbatim to the
+ * AArch64 and Win64 x86-64 IL2CPP guests. Any null pointer, out-of-bounds
+ * index/count, unsupported comparison option, non-ASCII / collation-sensitive
+ * culture input, or unmapped/unreadable guest page falls back verbatim to the
  * real guest method without mutating any guest register or memory.
  * ------------------------------------------------------------------------- */
 
@@ -226,6 +226,18 @@ uint64_t wire_dllhost_register_callback_v2(
 /* int Mono.Globalization.Unicode.SimpleCollator::IndexOf(string s, string target, int start, int length, CompareOptions opt)
  * AArch64 IL2CPP: x0=this, x1=s, x2=target, w3=start, w4=length, w5=opt -> w0 (i32). */
 #define WIRE_HLE_SIMPLE_COLLATOR_INDEX_OF_5  8u
+/* bool System.SpanHelpers::SequenceEqual(ref byte first, ref byte second, nuint length)
+ * AArch64 IL2CPP: x0=first, x1=second, x2=length(u64) -> w0 (0 or 1).
+ * Win64 x86-64:   rcx=first, rdx=second, r8=length(u64) -> eax (0 or 1). */
+#define WIRE_HLE_SPAN_SEQUENCE_EQUAL         9u
+/* int System.SpanHelpers::IndexOf(ref byte searchSpace, byte value, int length)
+ * AArch64 IL2CPP: x0=searchSpace, w1=value(u8), w2=length(i32) -> w0 (i32).
+ * Win64 x86-64:   rcx=searchSpace, dl=value(u8), r8d=length(i32) -> eax (i32). */
+#define WIRE_HLE_SPAN_INDEX_OF_BYTE          10u
+/* int System.SpanHelpers::IndexOf(ref byte searchSpace, byte value, nuint length)
+ * AArch64 IL2CPP: x0=searchSpace, w1=value(u8), x2=length(u64) -> w0 (i32).
+ * Win64 x86-64:   rcx=searchSpace, dl=value(u8), r8=length(u64) -> eax (i32). */
+#define WIRE_HLE_SPAN_INDEX_OF_BYTE_NUINT    11u
 
 typedef struct wire_hle_bcl_layout {
     uint32_t struct_size;      /* MUST equal sizeof(wire_hle_bcl_layout_t) */
